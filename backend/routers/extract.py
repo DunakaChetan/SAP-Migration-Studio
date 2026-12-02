@@ -7,6 +7,7 @@ import pandas as pd
 import io
 import json
 import logging
+import re
 # Suppress insecure request warnings for sandbox self-signed certs
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -16,6 +17,33 @@ from services.supabase_client import supabase_service
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/sap/extract", tags=["Extract"])
+
+
+def normalize_two_row_headers(df: pd.DataFrame, drop_second_row: bool = True) -> pd.DataFrame:
+    """Normalize 2-row headers (Row 1 = Table Name, Row 2 = Field Name) to 'Table.Field'."""
+    if df.empty or len(df) == 0:
+        return df
+
+    first_row_vals = [str(v).strip() for v in df.iloc[0].values]
+    col_bases = [re.sub(r"\.\d+$", "", str(col).strip()) for col in df.columns]
+
+    # Detect repeated table names in Row 1 with non-empty field names in Row 2
+    if len(col_bases) != len(set(col_bases)) and all(v and v.lower() != "nan" for v in first_row_vals):
+        combined_cols: List[str] = []
+        for tbl, fld in zip(col_bases, first_row_vals):
+            if "." in fld and fld.split(".", 1)[0].strip().lower() == tbl.lower():
+                combined_cols.append(fld)
+            elif tbl and not tbl.lower().startswith("unnamed:"):
+                combined_cols.append(f"{tbl}.{fld}")
+            else:
+                combined_cols.append(fld)
+
+        if len(combined_cols) == len(set(combined_cols)):
+            df.columns = combined_cols
+            if drop_second_row:
+                df = df.iloc[1:].reset_index(drop=True)
+
+    return df
 
 class ConnectionRequest(BaseModel):
     base_url: str
@@ -216,12 +244,7 @@ async def upload_file(file: UploadFile = File(...)):
         df = df.fillna("")
         
         # Check for 2-header row structure (e.g. Table Names in row 0, Field Names in row 1)
-        if not df.empty and len(df) > 0:
-            first_row_vals = [str(v).strip() for v in df.iloc[0].values]
-            col_bases = [str(col).split('.')[0] for col in df.columns]
-            if len(col_bases) != len(set(col_bases)) and len(set(first_row_vals)) == len(first_row_vals):
-                df.columns = first_row_vals
-                df = df.iloc[1:].reset_index(drop=True)
+        df = normalize_two_row_headers(df, drop_second_row=True)
 
         headers = list(df.columns)
         data = df.to_dict(orient="records")
@@ -246,12 +269,8 @@ async def upload_preview(files: List[UploadFile] = File(...)):
             # Replace NaN with empty string
             df = df.fillna("")
             
-            if not df.empty and len(df) > 0:
-                first_row_vals = [str(v).strip() for v in df.iloc[0].values]
-                col_bases = [str(col).split('.')[0] for col in df.columns]
-                if len(col_bases) != len(set(col_bases)) and len(set(first_row_vals)) == len(first_row_vals):
-                    df.columns = first_row_vals
-                    
+            df = normalize_two_row_headers(df, drop_second_row=False)
+
             results.append({
                 "filename": file.filename,
                 "headers": list(df.columns)
@@ -281,13 +300,8 @@ async def upload_merge(
             else:
                 continue
                 
-            if not df.empty and len(df) > 0:
-                first_row_vals = [str(v).strip() for v in df.iloc[0].values]
-                col_bases = [str(col).split('.')[0] for col in df.columns]
-                if len(col_bases) != len(set(col_bases)) and len(set(first_row_vals)) == len(first_row_vals):
-                    df.columns = first_row_vals
-                    df = df.iloc[1:].reset_index(drop=True)
-            
+            df = normalize_two_row_headers(df, drop_second_row=True)
+
             # Stringify all columns to avoid type mismatch during merge
             df = df.astype(str)
             dfs[file.filename] = df

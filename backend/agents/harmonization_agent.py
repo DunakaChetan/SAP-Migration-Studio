@@ -1850,14 +1850,8 @@ def parse_data_from_upload(content: bytes, filename: str) -> pd.DataFrame:
     else:
         df = pd.read_csv(io.BytesIO(content), dtype=str).fillna("")
 
-    if not df.empty and len(df) > 0:
-        first_row_vals = [str(v).strip() for v in df.iloc[0].values]
-        col_bases = [str(col).split('.')[0] for col in df.columns]
-        if len(col_bases) != len(set(col_bases)) and len(set(first_row_vals)) == len(first_row_vals):
-            df.columns = first_row_vals
-            df = df.iloc[1:].reset_index(drop=True)
-
-    return df
+    from routers.extract import normalize_two_row_headers
+    return normalize_two_row_headers(df, drop_second_row=True)
 
 
 # ══════════════════════════════════════════════════════════

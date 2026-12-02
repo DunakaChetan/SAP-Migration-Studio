@@ -4,8 +4,8 @@ import { useMigration, type SourceInstance, type MappingEntry } from '@/store/mi
 import { useToast } from '@/components/ui/toast';
 import { useLoading } from '@/components/ui/loading-overlay';
 import { OBJS } from '@/data/sap-schemas';
-import { generateMapping, getSAPSchema } from '@/services/ai-service';
-import { dl, expCSV, cn } from '@/lib/utils';
+import { generateMapping, getSAPSchema, exportMappingsExcel, uploadMappingFile } from '@/services/ai-service';
+import { cn } from '@/lib/utils';
 import {
   PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button, Badge,
   StatBox, StatsGrid, PageHeader
@@ -15,6 +15,17 @@ import {
   Check, Sparkles, AlertCircle, Pencil, Search, X, Plus, ChevronDown
 } from 'lucide-react';
 
+const TRANSFORM_OPTIONS = [
+  { value: 'none', label: 'None' },
+  { value: 'trim', label: 'Trim' },
+  { value: 'pad10', label: 'Pad 10 Digits' },
+  { value: 'country', label: 'Country ISO' },
+  { value: 'currency', label: 'Currency ISO' },
+  { value: 'date8', label: 'Date YYYYMMDD' },
+  { value: 'xref', label: 'XREF' },
+  { value: 'standard', label: 'Standard' },
+];
+
 export function Step2AIMapping() {
   const { state, dispatch } = useMigration();
   const navigate = useNavigate();
@@ -23,6 +34,7 @@ export function Step2AIMapping() {
 
   const selectedSources: SourceInstance[] = state.selectedSources || [];
   const hasMultiSources = selectedSources.length > 0;
+  const hasMultipleSources = selectedSources.length > 1;
 
   // Active source selection
   const [activeSourceId, setActiveSourceId] = useState<string>(() => {
@@ -57,7 +69,16 @@ export function Step2AIMapping() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [sapFields, setSapFields] = useState<any[]>([]);
+  const [mandatorySourceSet, setMandatorySourceSet] = useState<Set<string>>(new Set());
   const [isLoadingSchema, setIsLoadingSchema] = useState(true);
+  const [uploadReport, setUploadReport] = useState<{
+    filename: string;
+    total_rows: number;
+    valid_count: number;
+    error_count: number;
+    errors: { row: number | string; source: string; target: string; reasons: string[] }[];
+    validMappings: MappingEntry[];
+  } | null>(null);
 
   // Sync active source ID to store when changed
   const handleSwitchSource = (sourceId: string) => {
@@ -74,20 +95,25 @@ export function Step2AIMapping() {
       setIsLoadingSchema(true);
       try {
         const objName = state.obj === 'CUSTOMER' ? 'Customer' : state.obj === 'VENDOR' ? 'Vendor' : 'Material';
-        const res = await getSAPSchema(objName);
+        const srcSys = activeSource?.type || state.src;
+        const res = await getSAPSchema(objName, srcSys);
         const fields = (res.fields || []).map((f: any) => ({
           ...f,
           field_name: `${f.sap_structure}.${f.field_name}`
         }));
         setSapFields(fields);
+        setMandatorySourceSet(
+          new Set((res.mandatory_source_fields || []).map((s: string) => s.trim().toUpperCase()))
+        );
       } catch (err) {
         setSapFields([]);
+        setMandatorySourceSet(new Set());
       } finally {
         setIsLoadingSchema(false);
       }
     }
     fetchSchema();
-  }, [state.obj]);
+  }, [state.obj, activeSource?.type, state.src]);
 
   const updateActiveMappings = (newMappings: MappingEntry[]) => {
     if (activeSource) {
@@ -268,10 +294,10 @@ export function Step2AIMapping() {
       const syns = sem[f.n] || [f.n];
       let best: string | null = null, bs = 0;
       headers.forEach((h) => {
-        const hu = h.toUpperCase(), fn = f.n.toUpperCase();
+        const hu = h.toUpperCase(), hBase = (hu.split('.').pop() || hu), fn = f.n.toUpperCase();
         let sc = 0;
-        if (hu === fn || syns.map((s) => s.toUpperCase()).includes(hu)) sc = 90;
-        else if (hu.includes(fn) || fn.includes(hu)) sc = 72;
+        if (hu === fn || hBase === fn || syns.map((s) => s.toUpperCase()).includes(hBase)) sc = 90;
+        else if (hBase.includes(fn) || fn.includes(hBase)) sc = 72;
         if (sc > bs) { bs = sc; best = h; }
       });
       if (best && bs >= 40) {
@@ -536,90 +562,46 @@ export function Step2AIMapping() {
     }
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (evt) => {
-      const text = evt.target?.result as string;
-      const lines = text.split(/\r?\n/).filter(line => line.trim());
-      if (lines.length < 2) {
-        toast('Uploaded file is empty or invalid', 'err');
-        return;
-      }
+    const srcSystem = activeSource?.type || activeSource?.name || state.src;
+    showLoad('Validating Mapping Upload…', `Verifying source & target tables/fields in ${file.name}`);
 
-      const parseCSVLine = (str: string) => {
-        let inQuotes = false, token = '', tokens = [];
-        for (let i = 0; i < str.length; i++) {
-          if (str[i] === '"') inQuotes = !inQuotes;
-          else if (str[i] === ',' && !inQuotes) { tokens.push(token.trim()); token = ''; }
-          else token += str[i];
-        }
-        tokens.push(token.trim());
-        return tokens.map(t => t.replace(/^"|"$/g, ''));
-      };
+    try {
+      const result = await uploadMappingFile(file, srcSystem, state.obj, activeHeaders);
+      hideLoad();
 
-      const headers = parseCSVLine(lines[0]).map(h => h.toLowerCase());
-      const srcIdx = headers.findIndex(h => h === 'src' || h === 'source field');
-      const sapIdx = headers.findIndex(h => h === 'sap' || h === 'sap field');
-      const trIdx = headers.findIndex(h => h === 'tr' || h === 'transform');
-      const confIdx = headers.findIndex(h => h === 'conf' || h === 'confidence');
-      const reqIdx = headers.findIndex(h => h === 'req' || h === 'required');
-      const sapLabelIdx = headers.findIndex(h => h === 'saplabel' || h === 'label');
-      const noteIdx = headers.findIndex(h => h === 'note');
-
-      if (srcIdx === -1 || sapIdx === -1) {
-        toast('CSV must contain "src" and "sap" columns (or "Source Field" / "SAP Field")', 'err');
-        return;
-      }
-
-      const newMappings: MappingEntry[] = [];
-      for (let i = 1; i < lines.length; i++) {
-        const row = parseCSVLine(lines[i]);
-        if (row.length < 2) continue;
-
-        const src = row[srcIdx] || '';
-        const sap = row[sapIdx] || '';
-        const tr = trIdx !== -1 ? row[trIdx] || 'none' : 'none';
-        const conf = confIdx !== -1 ? parseInt(row[confIdx], 10) || 100 : 100;
-        const reqStr = reqIdx !== -1 ? row[reqIdx].toLowerCase() : 'false';
-        const req = reqStr === 'true' || reqStr === 'yes';
-        const sapLabel = sapLabelIdx !== -1 ? row[sapLabelIdx] : '';
-        const note = noteIdx !== -1 ? row[noteIdx] : 'Uploaded';
-
-        if (src || sap) {
-          newMappings.push({ src, sap, tr, conf, req, sapLabel, note });
-        }
-      }
-
-      if (hasMultiSources && activeSource) {
-        const updatedSources = selectedSources.map(s => {
-          if (s.id === activeSource.id) {
-            return { ...s, mapping: newMappings, isMappingComplete: newMappings.length > 0 };
-          }
-          return s;
+      if (result.error_count > 0) {
+        setUploadReport({
+          filename: file.name,
+          total_rows: result.total_rows,
+          valid_count: result.valid_count,
+          error_count: result.error_count,
+          errors: result.errors,
+          validMappings: result.mappings || [],
         });
-        dispatch({
-          type: 'BATCH_UPDATE',
-          updates: {
-            selectedSources: updatedSources,
-            mapping: newMappings,
-            isMappingSaved: false
-          }
-        });
+        toast(
+          `Validation failed: ${result.error_count} row(s) have invalid system, table, or field names.`,
+          'err'
+        );
       } else {
-        dispatch({ type: 'SET_FIELD', field: 'mapping', value: newMappings });
-        dispatch({ type: 'SET_FIELD', field: 'isMappingSaved', value: false });
+        setUploadReport(null);
+        updateActiveMappings(result.mappings || []);
+        toast(
+          `Verified & loaded ${result.valid_count} mappings from ${file.name}!`,
+          'ok'
+        );
       }
-
-      toast(`Successfully loaded ${newMappings.length} mappings from CSV!`, 'ok');
-
+    } catch (err: any) {
+      hideLoad();
+      toast(err?.message || 'Failed to upload mapping file', 'err');
+    } finally {
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
-    };
-    reader.readAsText(file);
+    }
   };
 
   const validMappings = activeMappings.filter(m => m.sap && m.sap.trim() !== '');
@@ -628,6 +610,43 @@ export function Step2AIMapping() {
   const mappedSources = activeMappings.map(m => m.src);
   const mappedSapFields = new Set(activeMappings.map(m => m.sap).filter(Boolean));
   const unmappedSourceList = activeHeaders.filter(h => !mappedSources.includes(h));
+
+  const mandatorySapBaseSet = new Set(
+    sapFields
+      .filter((f) => f.is_mandatory)
+      .map((f) => (f.field_name.split('.').pop() || f.field_name).toUpperCase())
+  );
+
+  const CORE_MANDATORY_SRC = new Set([
+    'KUNNR', 'LIFNR', 'MATNR', 'PRODUCT', 'PARTY_NUMBER', 'PARTY_NAME',
+    'CUSTOMER_NUMBER', 'VENDOR_NUMBER', 'CUSTOMER_NAME', 'VENDOR_NAME',
+    'NAME1', 'NAMORG1', 'COUNTRY', 'LAND1', 'BUKRS', 'RECON_ACCOUNT',
+    'AKONT', 'VKORG', 'SALES_ORG', 'VTWEG', 'DISTRIBUTION_CHANNEL',
+    'SPART', 'DIVISION', 'EKORG', 'MTART', 'MAKTX', 'MEINS', 'WERKS',
+    'BPID', 'NAMA', 'CTRY', 'SLSO', 'DIST', 'DIVI', 'RECON', 'CUNO',
+  ]);
+
+  const isSourceFieldMandatory = (srcField: string): boolean => {
+    if (!srcField) return false;
+    const upper = srcField.trim().toUpperCase();
+    const base = (upper.split('.').pop() || upper).trim();
+
+    // 1. Mapped to a mandatory SAP target field
+    const mapped = activeMappings.find((m) => m.src === srcField);
+    if (mapped) {
+      if (mapped.req) return true;
+      const targetMeta = sapFields.find((sf) => sf.field_name === mapped.sap);
+      if (targetMeta?.is_mandatory) return true;
+    }
+
+    // 2. DB source_fields linked to mandatory sap_fields
+    if (mandatorySourceSet.has(upper) || mandatorySourceSet.has(base)) {
+      return true;
+    }
+
+    // 3. Direct mandatory SAP base field name or core ERP required key
+    return mandatorySapBaseSet.has(base) || CORE_MANDATORY_SRC.has(base);
+  };
 
   const allSelectedSourcesMapped = selectedSources.length > 0
     ? selectedSources.every(s => (s.mapping && s.mapping.length > 0) || (s.id === activeSource?.id && activeMappings.length > 0))
@@ -654,12 +673,41 @@ export function Step2AIMapping() {
               />
             </div>
             <CardBody className="p-3 space-y-2 flex-1 overflow-y-auto scrollbar-thin">
-              {activeHeaders.filter(f => f.toLowerCase().includes(sourceSearch.toLowerCase())).map((f, i) => (
-                <div key={`${f}-${i}`} className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-[var(--bg-tertiary)] text-[10px] font-mono text-[var(--text-secondary)]">
-                  <span className="truncate">{f}</span>
-                  {activeMappings.find((m) => m.src === f) && <Badge variant="green" className="text-[8px]">mapped</Badge>}
-                </div>
-              ))}
+              {activeHeaders.filter(f => f.toLowerCase().includes(sourceSearch.toLowerCase())).map((f, i) => {
+                const isMapped = activeMappings.some((m) => m.src === f);
+                const isReq = isSourceFieldMandatory(f);
+                const dotIdx = f.indexOf('.');
+                return (
+                  <div
+                    key={`${f}-${i}`}
+                    title={f}
+                    className={cn(
+                      'flex items-start justify-between gap-1.5 px-2.5 py-1.5 rounded-lg border text-[10px] font-mono text-[var(--text-secondary)]',
+                      isMapped
+                        ? 'bg-emerald-50/40 dark:bg-emerald-950/15 border-emerald-200 dark:border-emerald-800/40'
+                        : isReq
+                          ? 'bg-red-50/35 dark:bg-red-950/15 border-red-200/80 dark:border-red-900/40'
+                          : 'bg-[var(--bg-tertiary)] border-[var(--border-light)]'
+                    )}
+                  >
+                    <span className="min-w-0 flex-1 whitespace-normal break-all leading-snug">
+                      {dotIdx > 0 ? (
+                        <>
+                          {f.slice(0, dotIdx)}
+                          <wbr />
+                          {f.slice(dotIdx)}
+                        </>
+                      ) : (
+                        f
+                      )}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                      {isReq && <Badge variant="red" className="text-[8px]">REQ</Badge>}
+                      {isMapped && <Badge variant="green" className="text-[8px]">mapped</Badge>}
+                    </div>
+                  </div>
+                );
+              })}
               {activeHeaders.length === 0 && (
                 <div className="text-[10px] text-[var(--text-tertiary)] text-center py-4">No source fields loaded for this source.</div>
               )}
@@ -682,16 +730,31 @@ export function Step2AIMapping() {
               {isLoadingSchema ? (
                 <div className="px-2.5 py-1.5 text-[10px] text-[var(--text-tertiary)]">Loading SAP schema...</div>
               ) : (
-                sapFields.filter(f => f.field_name.toLowerCase().includes(targetSearch.toLowerCase()) || (f.field_description && f.field_description.toLowerCase().includes(targetSearch.toLowerCase()))).map((f, i) => (
-                  <div key={`${f.field_name}-${i}`} className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-tertiary)]/50 border border-[var(--border-light)]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-mono text-[10px] text-teal-600 dark:text-teal-400 truncate">{f.field_name}</span>
-                      {f.is_mandatory ? <Badge variant="red" className="text-[8px]">REQ</Badge> :
-                        activeMappings.find((m) => m.sap === f.field_name) ? <Badge variant="green" className="text-[8px]">✓</Badge> : null}
+                sapFields.filter(f => f.field_name.toLowerCase().includes(targetSearch.toLowerCase()) || (f.field_description && f.field_description.toLowerCase().includes(targetSearch.toLowerCase()))).map((f, i) => {
+                  const isMapped = activeMappings.some((m) => m.sap === f.field_name);
+                  return (
+                    <div
+                      key={`${f.field_name}-${i}`}
+                      className={cn(
+                        'px-2.5 py-1.5 rounded-lg border',
+                        isMapped
+                          ? 'bg-emerald-50/40 dark:bg-emerald-950/15 border-emerald-200 dark:border-emerald-800/40'
+                          : f.is_mandatory
+                            ? 'bg-red-50/35 dark:bg-red-950/15 border-red-200/80 dark:border-red-900/40'
+                            : 'bg-[var(--bg-tertiary)]/50 border-[var(--border-light)]'
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="font-mono text-[10px] text-teal-600 dark:text-teal-400 min-w-0 flex-1 whitespace-normal break-all leading-snug">{f.field_name}</span>
+                        <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                          {f.is_mandatory && <Badge variant="red" className="text-[8px]">REQ</Badge>}
+                          {isMapped && <Badge variant="green" className="text-[8px]">✓</Badge>}
+                        </div>
+                      </div>
+                      <div className="text-[9.5px] text-[var(--text-tertiary)] truncate">{f.field_description || f.sap_structure}</div>
                     </div>
-                    <div className="text-[9.5px] text-[var(--text-tertiary)] truncate">{f.field_description || f.sap_structure}</div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </CardBody>
           </Card>
@@ -704,13 +767,13 @@ export function Step2AIMapping() {
             subtitle="Semantically map each source system's schema into standard SAP S/4HANA target fields"
           >
             <Button variant="secondary" icon={<ArrowLeft className="w-3.5 h-3.5" />} onClick={() => navigate('/')}>Back</Button>
-            {hasMultiSources && (
+            {hasMultipleSources && (
               <Button variant="cyan" icon={<Sparkles className="w-3.5 h-3.5" />} onClick={doAIMapAllSources}>
                 AI Map All Sources
               </Button>
             )}
             <Button variant="cyan" icon={<Bot className="w-3.5 h-3.5" />} onClick={doAIMapActiveSource}>
-              Map Current Source
+              {hasMultipleSources ? 'Map Current Source' : 'AI Mapping'}
             </Button>
             <Button variant="secondary" icon={<Save className="w-3.5 h-3.5" />} onClick={saveAllMappings} disabled={!activeMappings.length}>
               Save All Mappings
@@ -719,7 +782,7 @@ export function Step2AIMapping() {
               Load Mappings
             </Button>
             <div>
-              <input type="file" accept=".csv" className="hidden" ref={fileInputRef} onChange={handleFileUpload} />
+              <input type="file" accept=".xlsx,.xls,.csv" className="hidden" ref={fileInputRef} onChange={handleFileUpload} />
               <Button variant="secondary" icon={<Download className="w-3.5 h-3.5 rotate-180" />} onClick={() => fileInputRef.current?.click()}>
                 Upload Mapping
               </Button>
@@ -774,6 +837,45 @@ export function Step2AIMapping() {
             </StatsGrid>
           )}
 
+          {uploadReport && (
+            <div className="mb-4 rounded-xl border border-red-300 dark:border-red-800/50 bg-red-50/70 dark:bg-red-950/20 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div className="flex items-center gap-2 text-red-700 dark:text-red-300 font-bold text-[12px]">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>
+                    Upload Verification Failed for {uploadReport.filename} ({uploadReport.error_count} invalid / {uploadReport.valid_count} valid of {uploadReport.total_rows} rows)
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {uploadReport.valid_count > 0 && (
+                    <Button
+                      variant="success"
+                      size="sm"
+                      icon={<Check className="w-3 h-3" />}
+                      onClick={() => {
+                        updateActiveMappings(uploadReport.validMappings);
+                        toast(`Loaded ${uploadReport.valid_count} verified mapping row(s)`, 'ok');
+                        setUploadReport(null);
+                      }}
+                    >
+                      Load {uploadReport.valid_count} Valid Row(s)
+                    </Button>
+                  )}
+                  <Button variant="ghost" size="sm" icon={<X className="w-3 h-3" />} onClick={() => setUploadReport(null)}>
+                    Dismiss
+                  </Button>
+                </div>
+              </div>
+              <div className="max-h-40 overflow-y-auto scrollbar-thin space-y-1 text-[11px] text-red-800 dark:text-red-200">
+                {uploadReport.errors.map((err, idx) => (
+                  <div key={idx} className="px-2.5 py-1 rounded-lg bg-white/70 dark:bg-black/20 border border-red-200/70 dark:border-red-900/40 font-mono text-[10.5px]">
+                    <span className="font-bold">Row {err.row}</span> ({err.source} → {err.target}): {err.reasons.join('; ')}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Mapping Table */}
           <Card>
             <CardHeader
@@ -793,7 +895,31 @@ export function Step2AIMapping() {
                 >
                   Add Mapping
                 </Button>
-                <Button variant="secondary" size="sm" icon={<Download className="w-3 h-3" />} onClick={() => dl(expCSV(validMappings), `${activeSource?.name || 'source'}_mappings.csv`, 'text/csv')}>Export</Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Download className="w-3 h-3" />}
+                  disabled={!validMappings.length}
+                  onClick={async () => {
+                    try {
+                      const srcSystem = activeSource?.type || activeSource?.name || state.src;
+                      const { blob, filename } = await exportMappingsExcel(srcSystem, state.obj, validMappings);
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = filename;
+                      document.body.appendChild(a);
+                      a.click();
+                      a.remove();
+                      URL.revokeObjectURL(url);
+                      toast(`${filename} downloaded`, 'ok');
+                    } catch (err: any) {
+                      toast(err?.message || 'Failed to export mappings', 'err');
+                    }
+                  }}
+                >
+                  Export
+                </Button>
                 <div className="w-px h-4 bg-[var(--border)] mx-1" />
                 <Badge variant="green">≥80%</Badge>
                 <Badge variant="amber">60-79%</Badge>
@@ -862,12 +988,9 @@ export function Step2AIMapping() {
                       onChange={(e) => setDraftMapping((prev) => ({ ...prev, tr: e.target.value }))}
                       className="w-full text-[10.5px] rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] px-2 py-1.5 text-[var(--text-primary)] outline-none"
                     >
-                      <option value="none">None</option>
-                      <option value="trim">Trim</option>
-                      <option value="pad10">Pad 10 Digits</option>
-                      <option value="country">Country ISO</option>
-                      <option value="currency">Currency ISO</option>
-                      <option value="date8">Date YYYYMMDD</option>
+                      {TRANSFORM_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>{opt.label}</option>
+                      ))}
                     </select>
 
                     {/* Confirm Add */}
@@ -903,6 +1026,8 @@ export function Step2AIMapping() {
                         const borderCls = c >= 80 ? 'border-emerald-200 dark:border-emerald-800/30' : c >= 60 ? 'border-amber-200 dark:border-amber-800/30' : 'border-red-200 dark:border-red-800/30';
                         const isEditingSrc = editingMapping?.index === origIdx && editingMapping?.field === 'src';
                         const isEditingSap = editingMapping?.index === origIdx && editingMapping?.field === 'sap';
+                        const isSrcReq = isSourceFieldMandatory(m.src);
+                        const isSapReq = Boolean(m.req || sapFields.find((sf) => sf.field_name === m.sap)?.is_mandatory);
 
                         return (
                           <div key={`${origIdx}-${m.src}-${m.sap}`} className={cn('grid grid-cols-[1fr_30px_1fr_70px_140px_28px] gap-2 items-center px-3 py-2 rounded-xl border bg-[var(--bg-tertiary)]/30 group', borderCls)}>
@@ -912,6 +1037,7 @@ export function Step2AIMapping() {
                                 <span className="font-mono text-[11px] truncate text-primary-600 dark:text-primary-400">
                                   {m.src || '—'}
                                 </span>
+                                {isSrcReq && <Badge variant="red" className="text-[8px] px-1 font-bold shrink-0">REQ</Badge>}
                                 <button
                                   type="button"
                                   title="Change source field (unmapped fields)"
@@ -937,7 +1063,7 @@ export function Step2AIMapping() {
                                 <span className="font-mono text-[11px] truncate text-teal-600 dark:text-teal-400 font-semibold">
                                   {m.sap}
                                 </span>
-                                {m.req && <Badge variant="red" className="text-[8px] px-1 font-bold shrink-0">REQ</Badge>}
+                                {isSapReq && <Badge variant="red" className="text-[8px] px-1 font-bold shrink-0">REQ</Badge>}
                                 <button
                                   type="button"
                                   title="Change target SAP field (unmapped fields)"
@@ -972,12 +1098,9 @@ export function Step2AIMapping() {
                                 }}
                                 className="w-full text-[10.5px] rounded-md border border-[var(--border)] bg-[var(--bg-secondary)] px-2 py-1 text-[var(--text-primary)] outline-none"
                               >
-                                <option value="none">None</option>
-                                <option value="trim">Trim</option>
-                                <option value="pad10">Pad 10 Digits</option>
-                                <option value="country">Country ISO</option>
-                                <option value="currency">Currency ISO</option>
-                                <option value="date8">Date YYYYMMDD</option>
+                                {TRANSFORM_OPTIONS.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                ))}
                               </select>
                             </div>
 
@@ -998,7 +1121,11 @@ export function Step2AIMapping() {
                 <div className="p-8 text-center text-[var(--text-tertiary)]">
                   <Bot className="w-8 h-8 mx-auto mb-2 opacity-50" />
                   <p className="text-[13px] font-semibold text-[var(--text-primary)]">No Mappings Generated for this Source</p>
-                  <p className="text-[11px] mb-3">Click &quot;Map Current Source&quot; or &quot;AI Map All Sources&quot; to auto-generate, or add manually.</p>
+                  <p className="text-[11px] mb-3">
+                    {hasMultipleSources
+                      ? 'Click "Map Current Source" or "AI Map All Sources" to auto-generate, or add manually.'
+                      : 'Click "AI Mapping" to auto-generate, or add manually.'}
+                  </p>
                   <div className="flex items-center justify-center gap-2">
                     <Button variant="cyan" size="sm" icon={<Bot className="w-3.5 h-3.5" />} onClick={doAIMapActiveSource}>
                       Generate Mapping
@@ -1099,7 +1226,10 @@ export function Step2AIMapping() {
                                     )}
                                   >
                                     <span className="truncate">{opt}</span>
-                                    {isCurrent && <Check className="w-3 h-3 shrink-0" />}
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      {isSourceFieldMandatory(opt) && <Badge variant="red" className="text-[7.5px] px-1">REQ</Badge>}
+                                      {isCurrent && <Check className="w-3 h-3" />}
+                                    </div>
                                   </button>
                                 );
                               })
