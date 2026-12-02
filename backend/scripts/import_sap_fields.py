@@ -1,5 +1,7 @@
+import argparse
 import os
 import io
+import json
 import sys
 import re
 import warnings
@@ -10,10 +12,62 @@ warnings.filterwarnings("ignore", category=DeprecationWarning, message=".*Pyarro
 
 import pandas as pd
 import numpy as np
+from dotenv import load_dotenv
 
 # Add the parent directory to sys.path so we can import services
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ROOT_DIR = os.path.dirname(_BACKEND_DIR)
+load_dotenv(os.path.join(_BACKEND_DIR, ".env"))
+load_dotenv(os.path.join(_ROOT_DIR, ".env"))
+sys.path.append(_BACKEND_DIR)
 from services.supabase_client import supabase_service
+
+IMPORTANCE_INDEX_PATH = os.path.join(_BACKEND_DIR, "data", "sap_field_importance.json")
+
+
+def normalize_importance(raw_importance: str) -> Tuple[str, bool]:
+    """Normalize Excel Importance into ('Mandatory'|'Required'|'Optional'|'', is_mandatory)."""
+    val = str(raw_importance or "").strip()
+    if not val or val.lower() in ["nan", "none", "null"]:
+        return "", False
+    low = val.lower()
+    if "mandatory" in low or low in ["true", "x", "yes", "1"]:
+        return "Mandatory", True
+    if "required" in low:
+        return "Required", False
+    if "optional" in low:
+        return "Optional", False
+    return val, False
+
+
+def save_importance_index(object_name: str, fields: List[Dict[str, Any]]) -> None:
+    """Persist per-field Importance ('Mandatory'|'Required'|'Optional'|'') keyed by Object -> STRUCT.FIELD."""
+    data: Dict[str, Dict[str, str]] = {}
+    if os.path.exists(IMPORTANCE_INDEX_PATH):
+        try:
+            with open(IMPORTANCE_INDEX_PATH, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    data = loaded
+        except Exception:
+            data = {}
+
+    obj_map: Dict[str, str] = {}
+    for f in fields:
+        st = str(f.get("sap_structure") or "").strip().upper()
+        fn = str(f.get("field_name") or "").strip().upper()
+        if not fn:
+            continue
+        imp = str(f.get("importance") or "").strip()
+        if imp == "" and f.get("is_mandatory"):
+            imp = "Mandatory"
+        key = f"{st}.{fn}" if st else fn
+        obj_map[key] = imp
+
+    data[object_name.strip()] = obj_map
+    os.makedirs(os.path.dirname(IMPORTANCE_INDEX_PATH), exist_ok=True)
+    with open(IMPORTANCE_INDEX_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
 
 
 def get_excel_sheet_names(file_source: Union[str, bytes, io.BytesIO]) -> List[str]:
@@ -150,7 +204,7 @@ def parse_excel_sheet_to_fields(
             if col_decimal:
                 decimals = str(row.get(col_decimal, "")).strip()
 
-            is_mandatory = "mandatory" in importance.lower() or "required" in importance.lower() or importance.lower() in ["true", "x", "yes", "1"]
+            norm_imp, is_mandatory = normalize_importance(importance)
 
             field_desc = "" if field_desc.lower() == "nan" else field_desc
             field_type = "Text" if field_type.lower() in ["nan", ""] else field_type
@@ -167,6 +221,7 @@ def parse_excel_sheet_to_fields(
                 "decimals": decimals,
                 "sap_structure": sap_structure,
                 "field_name": sap_field,
+                "importance": norm_imp,
                 "is_mandatory": is_mandatory
             })
 
@@ -199,8 +254,8 @@ def parse_excel_sheet_to_fields(
             t_val = str(row.get(c_type, "String")).strip() if c_type in df.columns else "String"
             t_val = "String" if not t_val or t_val.lower() in ["nan", "none"] else t_val
 
-            req_val = str(row.get(c_req, "")).strip().lower() if c_req in df.columns else ""
-            is_mand = req_val in ["true", "1", "yes", "mandatory", "required", "x"]
+            raw_req = str(row.get(c_req, "")).strip() if c_req in df.columns else ""
+            norm_imp, is_mand = normalize_importance(raw_req)
 
             fields.append({
                 "sheet_name": target_sheet,
@@ -211,6 +266,7 @@ def parse_excel_sheet_to_fields(
                 "decimals": "",
                 "sap_structure": tbl,
                 "field_name": f_name,
+                "importance": norm_imp,
                 "is_mandatory": is_mand
             })
 
@@ -247,18 +303,29 @@ def upsert_fields_to_supabase(
             raise RuntimeError(f"Failed to create target object '{clean_obj_name}' in database.")
         obj_id = ins_obj.data[0]["id"]
 
-    # 2. Fetch existing fields for this object to calculate new vs updated counts
-    existing_res = client.table("sap_fields").select("sap_structure, field_name").eq("object_id", obj_id).execute()
-    existing_keys = {
-        (str(r.get("sap_structure", "")).strip(), str(r.get("field_name", "")).strip())
+    # 2. Fetch existing fields for this object (including UUIDs) so only changed/new rows are touched
+    existing_res = client.table("sap_fields").select("*").eq("object_id", obj_id).execute()
+    existing_map = {
+        (str(r.get("sap_structure", "")).strip(), str(r.get("field_name", "")).strip()): r
         for r in (existing_res.data or [])
     }
 
-    # 3. Deduplicate and format fields
+    # 3. Deduplicate and split into changed updates (preserving exact UUIDs) vs genuinely new inserts
     seen = set()
-    fields_to_upsert = []
-    new_count = 0
-    updated_count = 0
+    fields_to_insert = []
+    fields_to_update = []
+    unchanged_count = 0
+    dedup_fields: List[Dict[str, Any]] = []
+
+    compare_cols = (
+        "sheet_name",
+        "group_name",
+        "field_description",
+        "type",
+        "length",
+        "decimals",
+        "is_mandatory",
+    )
 
     for f in fields:
         structure = str(f.get("sap_structure") or clean_obj_name).strip()
@@ -271,13 +338,7 @@ def upsert_fields_to_supabase(
             continue
         seen.add(key)
 
-        if key in existing_keys:
-            updated_count += 1
-        else:
-            new_count += 1
-
-        fields_to_upsert.append({
-            "object_id": obj_id,
+        row_payload = {
             "sheet_name": str(f.get("sheet_name") or "Sheet1").strip(),
             "group_name": str(f.get("group_name") or clean_obj_name).strip(),
             "field_description": str(f.get("field_description") or field_name).strip(),
@@ -286,38 +347,58 @@ def upsert_fields_to_supabase(
             "decimals": str(f.get("decimals") or "").strip(),
             "sap_structure": structure,
             "field_name": field_name,
-            "is_mandatory": bool(f.get("is_mandatory", False))
-        })
+            "is_mandatory": bool(f.get("is_mandatory", False)),
+        }
+        dedup_fields.append({**row_payload, "importance": f.get("importance", "")})
 
-    # 4. Batch upsert into sap_fields on conflict (object_id, sap_structure, field_name)
+        if key in existing_map:
+            existing_row = existing_map[key]
+            changed_cols = {}
+            for col in compare_cols:
+                if col == "is_mandatory":
+                    if bool(existing_row.get(col, False)) != bool(row_payload[col]):
+                        changed_cols[col] = row_payload[col]
+                else:
+                    old_val = "" if existing_row.get(col) is None else str(existing_row.get(col)).strip()
+                    new_val = "" if row_payload[col] is None else str(row_payload[col]).strip()
+                    if old_val != new_val:
+                        changed_cols[col] = row_payload[col]
+
+            if changed_cols:
+                fields_to_update.append((existing_row["id"], changed_cols))
+            else:
+                unchanged_count += 1
+        else:
+            fields_to_insert.append({"object_id": obj_id, **row_payload})
+
+    # 4. Update ONLY changed rows in-place by primary UUID (id), insert any new rows
+    updated_count = 0
+    for row_id, changed_cols in fields_to_update:
+        client.table("sap_fields").update(changed_cols).eq("id", row_id).execute()
+        updated_count += 1
+
+    new_count = 0
     batch_size = 50
-    inserted_total = 0
+    for i in range(0, len(fields_to_insert), batch_size):
+        batch = fields_to_insert[i : i + batch_size]
+        client.table("sap_fields").insert(batch).execute()
+        new_count += len(batch)
 
-    for i in range(0, len(fields_to_upsert), batch_size):
-        batch = fields_to_upsert[i : i + batch_size]
-        try:
-            client.table("sap_fields").upsert(batch, on_conflict="object_id,sap_structure,field_name").execute()
-            inserted_total += len(batch)
-        except Exception as upsert_err:
-            print(f"Upsert on_conflict failed, trying insert: {upsert_err}")
-            try:
-                client.table("sap_fields").insert(batch).execute()
-                inserted_total += len(batch)
-            except Exception as ins_err:
-                print(f"Insert batch error: {ins_err}")
+    save_importance_index(clean_obj_name, dedup_fields)
 
     return {
         "status": "success",
         "object_id": obj_id,
         "object_name": clean_obj_name,
-        "total_fields": inserted_total,
+        "total_fields": len(dedup_fields),
         "new_fields": new_count,
         "updated_fields": updated_count,
-        "mandatory_count": sum(1 for f in fields_to_upsert if f["is_mandatory"])
+        "unchanged_fields": unchanged_count,
+        "mandatory_count": sum(1 for f in dedup_fields if f["is_mandatory"]),
     }
 
 
-def import_fields():
+def import_fields(only_object: Optional[str] = None):
     """CLI execution preserving original script functionality."""
     client = supabase_service.get_client()
     data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
@@ -329,6 +410,8 @@ def import_fields():
     ]
     
     for file_info in files_to_process:
+        if only_object and file_info["object_name"].lower() != only_object.strip().lower():
+            continue
         filepath = os.path.join(data_dir, file_info["filename"])
         if not os.path.exists(filepath):
             print(f"Skipping {file_info['filename']} - File not found.")
@@ -340,12 +423,19 @@ def import_fields():
             print(f"Could not parse valid fields from {file_info['filename']}.")
             continue
             
-        print(f"Found {len(fields)} fields in sheet '{sheet_name}' (row {row_idx}). Upserting to Supabase...")
+        print(f"Found {len(fields)} fields in sheet '{sheet_name}' (row {row_idx}). Updating Supabase...")
         res = upsert_fields_to_supabase(file_info["object_name"], file_info["desc"], fields, client=client)
-        print(f"Successfully processed {file_info['object_name']}: {res['new_fields']} new, {res['updated_fields']} updated.")
+        print(
+            f"Successfully processed {file_info['object_name']}: "
+            f"{res['new_fields']} new, {res['updated_fields']} updated, {res['unchanged_fields']} unchanged "
+            f"(mandatory: {res['mandatory_count']})."
+        )
 
     print("\nAll imports completed!")
 
 
 if __name__ == "__main__":
-    import_fields()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--object", help="Optional single object name to import (e.g. Customer)")
+    args = parser.parse_args()
+    import_fields(only_object=args.object)

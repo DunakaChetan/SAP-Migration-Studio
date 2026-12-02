@@ -618,12 +618,12 @@ export function Step2AIMapping() {
   );
 
   const CORE_MANDATORY_SRC = new Set([
-    'KUNNR', 'LIFNR', 'MATNR', 'PRODUCT', 'PARTY_NUMBER', 'PARTY_NAME',
-    'CUSTOMER_NUMBER', 'VENDOR_NUMBER', 'CUSTOMER_NAME', 'VENDOR_NAME',
-    'NAME1', 'NAMORG1', 'COUNTRY', 'LAND1', 'BUKRS', 'RECON_ACCOUNT',
-    'AKONT', 'VKORG', 'SALES_ORG', 'VTWEG', 'DISTRIBUTION_CHANNEL',
-    'SPART', 'DIVISION', 'EKORG', 'MTART', 'MAKTX', 'MEINS', 'WERKS',
-    'BPID', 'NAMA', 'CTRY', 'SLSO', 'DIST', 'DIVI', 'RECON', 'CUNO',
+    'KUNNR', 'LIFNR', 'MATNR', 'PRODUCT', 'PARTY_NUMBER',
+    'CUSTOMER_NUMBER', 'VENDOR_NUMBER', 'BU_GROUP', 'KTOKD', 'KTOKK',
+    'BUKRS', 'RECON_ACCOUNT', 'AKONT', 'VKORG', 'SALES_ORG',
+    'VTWEG', 'DISTRIBUTION_CHANNEL', 'SPART', 'DIVISION', 'EKORG',
+    'MTART', 'MAKTX', 'MEINS', 'WERKS', 'BPID', 'CUNO', 'SLSO',
+    'DIST', 'DIVI', 'RECON',
   ]);
 
   const isSourceFieldMandatory = (srcField: string): boolean => {
@@ -631,12 +631,12 @@ export function Step2AIMapping() {
     const upper = srcField.trim().toUpperCase();
     const base = (upper.split('.').pop() || upper).trim();
 
-    // 1. Mapped to a mandatory SAP target field
+    // 1. Mapped to a mandatory SAP target field (prefer live DB sapFields is_mandatory)
     const mapped = activeMappings.find((m) => m.src === srcField);
     if (mapped) {
-      if (mapped.req) return true;
       const targetMeta = sapFields.find((sf) => sf.field_name === mapped.sap);
-      if (targetMeta?.is_mandatory) return true;
+      if (targetMeta) return Boolean(targetMeta.is_mandatory);
+      if (mapped.req) return true;
     }
 
     // 2. DB source_fields linked to mandatory sap_fields
@@ -644,7 +644,7 @@ export function Step2AIMapping() {
       return true;
     }
 
-    // 3. Direct mandatory SAP base field name or core ERP required key
+    // 3. Direct mandatory SAP base field name or core ERP mandatory key
     return mandatorySapBaseSet.has(base) || CORE_MANDATORY_SRC.has(base);
   };
 
@@ -702,7 +702,7 @@ export function Step2AIMapping() {
                       )}
                     </span>
                     <div className="flex items-center gap-1 shrink-0 pt-0.5">
-                      {isReq && <Badge variant="red" className="text-[8px]">REQ</Badge>}
+                      {isReq && <Badge variant="red" className="text-[8px]">MANDT</Badge>}
                       {isMapped && <Badge variant="green" className="text-[8px]">mapped</Badge>}
                     </div>
                   </div>
@@ -747,7 +747,7 @@ export function Step2AIMapping() {
                       <div className="flex items-start justify-between gap-1.5">
                         <span className="font-mono text-[10px] text-teal-600 dark:text-teal-400 min-w-0 flex-1 whitespace-normal break-all leading-snug">{f.field_name}</span>
                         <div className="flex items-center gap-1 shrink-0 pt-0.5">
-                          {f.is_mandatory && <Badge variant="red" className="text-[8px]">REQ</Badge>}
+                          {f.is_mandatory && <Badge variant="red" className="text-[8px]">MANDT</Badge>}
                           {isMapped && <Badge variant="green" className="text-[8px]">✓</Badge>}
                         </div>
                       </div>
@@ -1027,7 +1027,8 @@ export function Step2AIMapping() {
                         const isEditingSrc = editingMapping?.index === origIdx && editingMapping?.field === 'src';
                         const isEditingSap = editingMapping?.index === origIdx && editingMapping?.field === 'sap';
                         const isSrcReq = isSourceFieldMandatory(m.src);
-                        const isSapReq = Boolean(m.req || sapFields.find((sf) => sf.field_name === m.sap)?.is_mandatory);
+                        const targetMeta = sapFields.find((sf) => sf.field_name === m.sap);
+                        const isSapReq = targetMeta ? Boolean(targetMeta.is_mandatory) : Boolean(m.req);
 
                         return (
                           <div key={`${origIdx}-${m.src}-${m.sap}`} className={cn('grid grid-cols-[1fr_30px_1fr_70px_140px_28px] gap-2 items-center px-3 py-2 rounded-xl border bg-[var(--bg-tertiary)]/30 group', borderCls)}>
@@ -1037,7 +1038,7 @@ export function Step2AIMapping() {
                                 <span className="font-mono text-[11px] truncate text-primary-600 dark:text-primary-400">
                                   {m.src || '—'}
                                 </span>
-                                {isSrcReq && <Badge variant="red" className="text-[8px] px-1 font-bold shrink-0">REQ</Badge>}
+                                {isSrcReq && <Badge variant="red" className="text-[8px] px-1 font-bold shrink-0">MANDT</Badge>}
                                 <button
                                   type="button"
                                   title="Change source field (unmapped fields)"
@@ -1063,7 +1064,7 @@ export function Step2AIMapping() {
                                 <span className="font-mono text-[11px] truncate text-teal-600 dark:text-teal-400 font-semibold">
                                   {m.sap}
                                 </span>
-                                {isSapReq && <Badge variant="red" className="text-[8px] px-1 font-bold shrink-0">REQ</Badge>}
+                                {isSapReq && <Badge variant="red" className="text-[8px] px-1 font-bold shrink-0">MANDT</Badge>}
                                 <button
                                   type="button"
                                   title="Change target SAP field (unmapped fields)"
@@ -1227,7 +1228,7 @@ export function Step2AIMapping() {
                                   >
                                     <span className="truncate">{opt}</span>
                                     <div className="flex items-center gap-1 shrink-0">
-                                      {isSourceFieldMandatory(opt) && <Badge variant="red" className="text-[7.5px] px-1">REQ</Badge>}
+                                      {isSourceFieldMandatory(opt) && <Badge variant="red" className="text-[7.5px] px-1">MANDT</Badge>}
                                       {isCurrent && <Check className="w-3 h-3" />}
                                     </div>
                                   </button>
@@ -1270,7 +1271,7 @@ export function Step2AIMapping() {
                                     </div>
                                   </div>
                                   <div className="flex items-center gap-1 shrink-0">
-                                    {f.is_mandatory && <Badge variant="red" className="text-[7.5px] px-1">REQ</Badge>}
+                                    {f.is_mandatory && <Badge variant="red" className="text-[7.5px] px-1">MANDT</Badge>}
                                     {isCurrent && <Check className="w-3 h-3 text-teal-600" />}
                                   </div>
                                 </button>

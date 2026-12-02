@@ -88,18 +88,81 @@ def save_source_fields(req: SaveSourceFieldsRequest):
             raise HTTPException(status_code=400, detail="Failed to save mappings. One or more entries might be invalid or conflicting.")
     return {"status": "success", "inserted": len(payload)}
 
+OBJECT_SOURCE_XLSX = {
+    "Customer": "SAP_Custmor.xlsx",
+    "Vendor": "SAP_Vendor.xlsx",
+    "Material": "SAP_Material.xlsx",
+}
+
+
+def _load_importance_map(canonical_obj: str) -> Dict[tuple, str]:
+    """Load 3-state Importance ('Mandatory'|'Required'|'Optional'|'') per (STRUCT, FIELD)."""
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    idx_path = os.path.join(base_dir, "data", "sap_field_importance.json")
+    result: Dict[tuple, str] = {}
+
+    if os.path.exists(idx_path):
+        try:
+            with open(idx_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            obj_entries = None
+            for k, v in (data or {}).items():
+                if k.strip().lower() == canonical_obj.strip().lower():
+                    obj_entries = v
+                    break
+            if isinstance(obj_entries, dict):
+                for key_str, imp_val in obj_entries.items():
+                    if "." in key_str:
+                        st, fn = key_str.split(".", 1)
+                        result[(st.strip().upper(), fn.strip().upper())] = str(imp_val or "")
+                    else:
+                        result[("", key_str.strip().upper())] = str(imp_val or "")
+                return result
+        except Exception as exc:
+            logger.debug(f"Could not read sap_field_importance.json: {exc}")
+
+    # Fallback: parse original object Excel sheet if index hasn't been generated for this object
+    xlsx_name = OBJECT_SOURCE_XLSX.get(canonical_obj)
+    if xlsx_name:
+        xlsx_path = os.path.join(base_dir, "data", xlsx_name)
+        if os.path.exists(xlsx_path):
+            try:
+                from scripts.import_sap_fields import parse_excel_sheet_to_fields
+                _, _, parsed_fields = parse_excel_sheet_to_fields(xlsx_path)
+                for pf in parsed_fields:
+                    st = str(pf.get("sap_structure") or "").strip().upper()
+                    fn = str(pf.get("field_name") or "").strip().upper()
+                    if fn:
+                        result[(st, fn)] = str(pf.get("importance") or "")
+            except Exception as exc:
+                logger.debug(f"Could not fallback-parse {xlsx_name} for importance: {exc}")
+
+    return result
+
+
 @router.get("/schema")
 def get_schema(object_name: str = "Customer", source_system: Optional[str] = None):
     client = supabase_service.get_client()
     # 1. Fetch object ID
-    res_obj = client.table("sap_objects").select("id").ilike("name", object_name).execute()
+    res_obj = client.table("sap_objects").select("id, name").ilike("name", object_name).execute()
     if not res_obj.data:
         raise HTTPException(status_code=404, detail="SAP Object not found")
     
     obj_id = res_obj.data[0]["id"]
+    canonical_obj = res_obj.data[0].get("name") or object_name
     
-    # 2. Fetch fields
+    # 2. Fetch fields and attach 3-state Importance ('Mandatory'|'Required'|'Optional'|'')
     res_fields = client.table("sap_fields").select("*").eq("object_id", obj_id).execute()
+    importance_map = _load_importance_map(canonical_obj)
+    enriched_fields = []
+    for f in (res_fields.data or []):
+        st_u = str(f.get("sap_structure") or "").strip().upper()
+        fn_u = str(f.get("field_name") or "").strip().upper()
+        if (st_u, fn_u) in importance_map:
+            imp_val = importance_map[(st_u, fn_u)]
+        else:
+            imp_val = "Mandatory" if f.get("is_mandatory") else ""
+        enriched_fields.append({**f, "importance": imp_val})
 
     # 3. Optionally resolve known mandatory source fields from source_fields -> sap_fields
     mandatory_source_fields: List[str] = []
@@ -107,7 +170,7 @@ def get_schema(object_name: str = "Customer", source_system: Optional[str] = Non
         sys_res = client.table("source_systems").select("id").ilike("name", source_system.upper()).limit(1).execute()
         if sys_res.data:
             sys_id = sys_res.data[0]["id"]
-            mandatory_sap_ids = {f["id"] for f in (res_fields.data or []) if f.get("is_mandatory")}
+            mandatory_sap_ids = {f["id"] for f in enriched_fields if f.get("is_mandatory")}
             if mandatory_sap_ids:
                 res_sf = (
                     client.table("source_fields")
@@ -127,7 +190,7 @@ def get_schema(object_name: str = "Customer", source_system: Optional[str] = Non
 
     return {
         "object_name": object_name,
-        "fields": res_fields.data,
+        "fields": enriched_fields,
         "mandatory_source_fields": list(dict.fromkeys(mandatory_source_fields)),
     }
 
@@ -408,7 +471,7 @@ def build_mapping_template_xlsx(
     if not os.path.exists(template_path):
         raise FileNotFoundError(f"Mapping template not found: {template_path}")
 
-    # Load database metadata for target object fields
+    # Load database metadata & 3-state Importance for target object fields
     sf_by_pair: Dict[tuple, Dict[str, Any]] = {}
     sf_by_field: Dict[str, Dict[str, Any]] = {}
     canonical_obj = (
@@ -417,6 +480,7 @@ def build_mapping_template_xlsx(
         else "Material" if "MATERIAL" in target_object.upper()
         else target_object.strip()
     )
+    importance_map = _load_importance_map(canonical_obj)
     try:
         client = supabase_service.get_client()
         res_obj = client.table("sap_objects").select("id, name").ilike("name", canonical_obj).limit(1).execute()
@@ -479,8 +543,15 @@ def build_mapping_template_xlsx(
             resolved_len = int(len_str) if len_str.isdigit() else len_str
 
         decimals = sf_meta.get("decimals") if sf_meta.get("decimals") not in (None, "") else ""
-        is_mandatory = bool(sf_meta.get("is_mandatory")) or bool(m.get("req"))
-        field_status = "Mandatory" if is_mandatory else "Optional"
+        imp_key = (resolved_struct.upper(), resolved_field.upper())
+        if imp_key in importance_map:
+            field_status = importance_map[imp_key]
+        elif sf_meta.get("importance"):
+            field_status = str(sf_meta["importance"]).strip()
+        elif sf_meta.get("is_mandatory") or m.get("req"):
+            field_status = "Mandatory"
+        else:
+            field_status = ""
 
         field_desc = str(sf_meta.get("field_description") or m.get("sapLabel") or resolved_field).strip()
 
