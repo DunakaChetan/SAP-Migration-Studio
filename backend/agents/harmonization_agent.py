@@ -830,11 +830,16 @@ class HarmonizationAgent:
             )
 
         mask = ~df.apply(row_is_empty, axis=1)
+        empty_indices = df.index[~mask]
         df = df[mask]
         after = len(df)
         removed = before - after
         if removed > 0:
             self.fix_log.append(f"[EmptyFilter] Removed {removed} fully empty rows")
+            for idx in empty_indices:
+                self.fix_log.append(
+                    f"[EmptyFilter::Detail] Row {int(idx) + 1} (Row): '(100% empty)' → 'Removed (Empty Row)'"
+                )
         self.stats["empty_removed"] = removed
         return df.reset_index(drop=True)
 
@@ -999,25 +1004,93 @@ class HarmonizationAgent:
             self.fix_log.append(f"[Dedup] Key field '{key_field}' not found — skipping dedup")
             return df
 
+        df = df.reset_index(drop=True)
         before = len(df)
-        # Drop rows with empty key first
-        df = df[df[key_col].apply(lambda v: str(v).strip().lower() not in ["", "nan", "none", "null", "<na>"])]
-        # Drop duplicate keys: if multi-source (_source_name or SOURCE present), deduplicate within each source
-        # so records with identical keys in different ERPs are not wiped out against each other
+
         src_col = None
         if "_source_name" in df.columns:
             src_col = "_source_name"
         elif "SOURCE" in df.columns:
             src_col = "SOURCE"
 
-        if src_col:
-            df = df.drop_duplicates(subset=[key_col, src_col], keep="first")
-        else:
-            df = df.drop_duplicates(subset=[key_col], keep="first")
-        after = len(df)
-        removed = before - after
+        empty_mask = df[key_col].apply(lambda v: str(v).strip().lower() in ["", "nan", "none", "null", "<na>"])
+        # Drop rows with empty key first before duplicate check
+        df_non_empty = df[~empty_mask]
+        # Drop duplicate keys: if multi-source (_source_name or SOURCE present), deduplicate within each source
+        # so records with identical keys in different ERPs are not wiped out against each other
+        subset_cols = [key_col, src_col] if src_col else [key_col]
+        dup_mask = df_non_empty.duplicated(subset=subset_cols, keep="first")
+
+        empty_count = int(empty_mask.sum())
+        dup_count = int(dup_mask.sum())
+        removed = empty_count + dup_count
+
         if removed > 0:
-            self.fix_log.append(f"[Dedup] Removed {removed} duplicate/empty-key rows on '{key_col}'")
+            breakdown = []
+            if dup_count > 0:
+                breakdown.append(f"{dup_count} duplicate")
+            if empty_count > 0:
+                breakdown.append(f"{empty_count} empty-key")
+            self.fix_log.append(f"[Dedup] Removed {removed} rows on '{key_col}' ({' & '.join(breakdown)})")
+
+        def _row_context_tags(idx: Any, include_key: bool = False) -> str:
+            tags: List[str] = []
+            if include_key:
+                kv = str(df.at[idx, key_col]).strip()
+                if kv and kv.lower() not in ["nan", "none", "null", "<na>"]:
+                    tags.append(f"[{key_col}={kv}]")
+            if src_col:
+                sv = str(df.at[idx, src_col]).strip()
+                if sv and sv.lower() not in ["nan", "none", "null", "<na>"]:
+                    tags.append(f"[Source={sv}]")
+
+            priority_cols: List[str] = []
+            other_cols: List[str] = []
+            for c in df.columns:
+                if c in (key_col, src_col, "SOURCE", "_source_name"):
+                    continue
+                base = c.split(".")[-1].upper() if "." in c else c.upper()
+                if any(tok in base for tok in ["NAME", "NAMORG", "MAKTX", "DESC", "TITLE", "SORTL", "SMTP", "EMAIL", "STREET", "STRAS", "CITY", "ORT01", "LAND", "COUNTRY", "ACCOUNT", "PARTY", "VENDOR", "CUST"]):
+                    priority_cols.append(c)
+                else:
+                    other_cols.append(c)
+
+            added = 0
+            for c in priority_cols + other_cols:
+                val = str(df.at[idx, c]).strip()
+                if val and val.lower() not in ["", "nan", "none", "null", "<na>"]:
+                    short_c = c.split(".")[-1] if "." in c else c
+                    clean_v = val.replace("[", "(").replace("]", ")")[:35]
+                    tags.append(f"[{short_c}={clean_v}]")
+                    added += 1
+                    if added >= 2:
+                        break
+            if not include_key and added == 0:
+                tags.append("[OtherFields=(empty)]")
+            return (" " + " ".join(tags)) if tags else ""
+
+        first_seen_row: Dict[tuple, int] = {}
+        for idx, is_dup in zip(df_non_empty.index, dup_mask):
+            key_tuple = tuple(df_non_empty.at[idx, c] for c in subset_cols)
+            row_num = int(idx) + 1
+            if not is_dup:
+                if key_tuple not in first_seen_row:
+                    first_seen_row[key_tuple] = row_num
+            else:
+                key_val = str(df_non_empty.at[idx, key_col]).strip()
+                ctx_str = _row_context_tags(idx, include_key=True)
+                kept_row = first_seen_row.get(key_tuple, "?")
+                self.fix_log.append(
+                    f"[Dedup::Detail] Row {row_num}{ctx_str} ({key_col}): '{key_val}' → 'Removed Duplicate (kept Row {kept_row})'"
+                )
+
+        for idx in df.index[empty_mask]:
+            ctx_str = _row_context_tags(idx, include_key=False)
+            self.fix_log.append(
+                f"[Dedup::Detail] Row {int(idx) + 1}{ctx_str} ({key_col}): '(empty)' → 'Removed (Empty Key)'"
+            )
+
+        df = df_non_empty[~dup_mask]
         self.stats["deduped"] = removed
         return df.reset_index(drop=True)
 

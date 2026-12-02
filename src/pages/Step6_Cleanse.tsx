@@ -7,7 +7,8 @@ import { useLoading } from '@/components/ui/loading-overlay';
 import { dl, expCSV } from '@/lib/utils';
 import {
   PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button,
-  StatBox, StatsGrid, DataTable, InfoBox, EmptyState, PageHeader
+  StatBox, StatsGrid, DataTable, InfoBox, EmptyState, PageHeader,
+  RuleImpactBarChart, type RuleImpactGroup, type RuleChangeDetail
 } from '@/components/shared';
 import {
   ArrowLeft, ArrowRight, Sparkles, Download, Bot, Upload, Save,
@@ -1619,6 +1620,72 @@ export function Step6Cleanse() {
                     <StatBox value={summary.validation_fixes?.count ?? summary.validation_fixes?.total ?? summary.validation_fixes?.items?.length ?? 0} label="Validation Fixes" color="var(--color-teal)" />
                     <StatBox value={summary.cleanser_fixes?.count ?? summary.cleanser_fixes?.total ?? summary.cleanser_fixes?.items?.length ?? 0} label="Cleanser Fixes" color="var(--color-success)" />
                   </StatsGrid>
+
+                  <RuleImpactBarChart
+                    title="Cleansing Rule Impact"
+                    subtitle="Click any rule bar to inspect exact before → after values modified during cleansing"
+                    groups={(() => {
+                      const buckets: Array<{ category: string; items?: FixItem[] }> = [
+                        { category: 'Dynamic AI Rule', items: summary.dynamic_fixes?.items },
+                        { category: 'Validation Fix', items: summary.validation_fixes?.items },
+                        { category: 'Cleanser Rule', items: summary.cleanser_fixes?.items },
+                        { category: 'Manual Edit', items: summary.manual_fixes?.items },
+                      ];
+                      const pkCols = cleanedRows.length > 0 ? detectKeyColumns(Object.keys(cleanedRows[0] || {})) : [];
+                      const primaryKeyCol = pkCols[0];
+                      const map = new Map<string, {
+                        ruleName: string;
+                        category: string;
+                        changes: RuleChangeDetail[];
+                        rows: Set<string>;
+                        fields: Set<string>;
+                      }>();
+
+                      for (const bucket of buckets) {
+                        for (const item of bucket.items || []) {
+                          if (!item) continue;
+                          const oldStr = String(item.old ?? '');
+                          const newStr = String(item.new ?? '');
+                          if (oldStr === newStr) continue;
+                          const ruleName = (item.rule_code && String(item.rule_code).trim()) || `${bucket.category} (${item.field || 'Value'})`;
+                          let acc = map.get(ruleName);
+                          if (!acc) {
+                            acc = { ruleName, category: bucket.category, changes: [], rows: new Set(), fields: new Set() };
+                            map.set(ruleName, acc);
+                          }
+                          const rowNum = Number(item.row);
+                          const rowObj = Number.isFinite(rowNum) && rowNum >= 1 ? cleanedRows[rowNum - 1] : undefined;
+                          const pkVal = primaryKeyCol && rowObj && rowObj[primaryKeyCol] != null && String(rowObj[primaryKeyCol]).trim() !== ''
+                            ? `${primaryKeyCol}=${String(rowObj[primaryKeyCol])}`
+                            : undefined;
+                          const field = item.field || 'Value';
+                          acc.changes.push({
+                            row: item.row ?? '—',
+                            pk: pkVal,
+                            field,
+                            oldValue: oldStr,
+                            newValue: newStr,
+                            phase: bucket.category,
+                          });
+                          if (item.row != null) acc.rows.add(String(item.row));
+                          if (field) acc.fields.add(field);
+                        }
+                      }
+
+                      return Array.from(map.values())
+                        .map((acc): RuleImpactGroup => ({
+                          ruleName: acc.ruleName,
+                          category: acc.category,
+                          totalChanges: acc.changes.length,
+                          affectedRows: acc.rows.size,
+                          fields: Array.from(acc.fields),
+                          changes: acc.changes,
+                        }))
+                        .sort((a, b) => b.totalChanges - a.totalChanges);
+                    })()}
+                    accentColor="emerald"
+                    emptyMessage="No rule-based value changes were recorded in this cleansing run."
+                  />
 
                   {/* 1. Dynamic AI Fixes Breakdown */}
                   {summary.dynamic_fixes?.items && summary.dynamic_fixes.items.length > 0 && (

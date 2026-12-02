@@ -319,6 +319,7 @@ export function Step3Extract() {
       try {
         const updatedSources = [...state.selectedSources];
         let allRows: Record<string, any>[] = [];
+        let firstSourceResponse: any = null;
 
         for (let i = 0; i < state.selectedSources.length; i++) {
           const src = state.selectedSources[i];
@@ -384,6 +385,7 @@ export function Step3Extract() {
 
             if (res.ok) {
               const data = await res.json();
+              if (i === 0) firstSourceResponse = data;
               rows = (data.data || []).map((r: any) => ({ ...r, _source_name: src.name }));
               sourceTables = data.tables || [];
               sourceEdaStats = data.eda_stats || [];
@@ -427,23 +429,27 @@ export function Step3Extract() {
           await new Promise(r => setTimeout(r, 250));
         }
 
-        // Profile the combined dataset
+        // Profile the combined dataset only when 2+ sources exist; for a single source, reuse its result
         let profileData: any = {};
-        try {
-          const profileRes = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/sap/extract/execute_file`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              target_object: objName,
-              mappings: state.mapping,
-              raw_data: allRows
-            })
-          });
+        if (numSources > 1) {
+          try {
+            const profileRes = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/sap/extract/execute_file`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                target_object: objName,
+                mappings: state.mapping,
+                raw_data: allRows
+              })
+            });
 
-          if (profileRes.ok) {
-            profileData = await profileRes.json();
-          }
-        } catch { }
+            if (profileRes.ok) {
+              profileData = await profileRes.json();
+            }
+          } catch { }
+        } else if (firstSourceResponse) {
+          profileData = firstSourceResponse;
+        }
 
         const combinedTables = (profileData.tables && profileData.tables.length > 0)
           ? profileData.tables

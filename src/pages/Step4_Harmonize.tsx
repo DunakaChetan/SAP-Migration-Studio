@@ -6,8 +6,109 @@ import { dl, expCSV } from '@/lib/utils';
 import { jsPDF } from 'jspdf';
 import {
   PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button,
-  StatBox, StatsGrid, DataTable, PageHeader, EmptyState, Select, Badge
+  StatBox, StatsGrid, DataTable, PageHeader, EmptyState, Select, Badge,
+  RuleImpactBarChart, type RuleImpactGroup, type RuleChangeDetail
 } from '@/components/shared';
+
+function buildHarmonizeRuleGroups(fixLog: string[]): RuleImpactGroup[] {
+  if (!Array.isArray(fixLog) || fixLog.length === 0) return [];
+  const IGNORED_TAGS = new Set(['Init', 'ColumnNaming', 'Mapping', 'Merge', 'HeaderCleanup', 'LLM-Filter']);
+
+  type Acc = {
+    ruleName: string;
+    changes: RuleChangeDetail[];
+    rows: Set<string>;
+    fields: Set<string>;
+    summaryCount: number;
+    summaryDetails: RuleChangeDetail[];
+  };
+  const map = new Map<string, Acc>();
+
+  const getAcc = (ruleName: string): Acc => {
+    let acc = map.get(ruleName);
+    if (!acc) {
+      acc = { ruleName, changes: [], rows: new Set(), fields: new Set(), summaryCount: 0, summaryDetails: [] };
+      map.set(ruleName, acc);
+    }
+    return acc;
+  };
+
+  for (const line of fixLog) {
+    const tagMatch = line.match(/^\[([^\]]+)\]\s*(.*)$/);
+    if (!tagMatch) continue;
+    const rawTag = tagMatch[1].trim();
+    const rest = tagMatch[2].trim();
+    const ruleName = rawTag.replace(/::Detail$/i, '');
+    if (!ruleName || IGNORED_TAGS.has(ruleName)) continue;
+
+    // Parse cell-level detail entries: Row X [PK=...] (Field): 'old' → 'new'
+    const rowMatch = rest.match(/\bRow\s+(\d+)/i);
+    const pkMatches = Array.from(rest.matchAll(/\[([^\]=]+=[^\]]+)\]/g)).map((m) => m[1]);
+    const pkValue = pkMatches.length > 0 ? pkMatches.join(' · ') : undefined;
+    const fieldMatch = rest.match(/\((?:['"]?)([A-Za-z0-9_.]+)(?:['"]?)\):/);
+    const afterColon = fieldMatch
+      ? rest.slice(rest.indexOf(fieldMatch[0]) + fieldMatch[0].length).trim()
+      : rest;
+
+    const arrow = afterColon.includes('→') ? '→' : afterColon.includes('->') ? '->' : '';
+    if (arrow && (rowMatch || fieldMatch)) {
+      const parts = afterColon.split(arrow);
+      const oldVal = (parts[0] || '').trim().replace(/^['"]|['"]$/g, '');
+      const newVal = (parts.slice(1).join(arrow) || '').trim().replace(/^['"]|['"]$/g, '');
+      const field = fieldMatch ? fieldMatch[1] : 'Value';
+      const rowNum = rowMatch ? Number(rowMatch[1]) : '—';
+      const acc = getAcc(ruleName);
+      acc.changes.push({
+        row: rowNum,
+        pk: pkValue,
+        field,
+        oldValue: oldVal,
+        newValue: newVal,
+        phase: 'Harmonization',
+      });
+      if (rowMatch) acc.rows.add(rowMatch[1]);
+      if (field) acc.fields.add(field);
+      continue;
+    }
+
+    // Summary-only rule log lines (e.g. [Dedup] Removed 12 duplicate row(s), [EmptyFilter], etc.)
+    const numMatch = rest.match(/(\d+)\s+(?:duplicate|empty|invalid|rows?|values?|fields?|records?|cols?|columns?)/i)
+      || rest.match(/(?:Removed|Fixed|Standardized|Cleaned|Trimmed|Normalized|Modified)\s+(\d+)/i);
+    if (numMatch) {
+      const cnt = Number(numMatch[1]);
+      if (cnt > 0) {
+        const acc = getAcc(ruleName);
+        acc.summaryCount += cnt;
+        acc.summaryDetails.push({
+          row: 'Batch',
+          field: ruleName,
+          oldValue: `${cnt} record(s)`,
+          newValue: 'Processed by rule',
+          phase: 'Harmonization',
+          details: rest,
+        });
+      }
+    }
+  }
+
+  return Array.from(map.values())
+    .map((acc): RuleImpactGroup => {
+      const hasDetails = acc.changes.length > 0;
+      const changes = hasDetails ? acc.changes : acc.summaryDetails;
+      const totalChanges = hasDetails ? acc.changes.length : acc.summaryCount;
+      const affectedRows = hasDetails ? acc.rows.size : acc.summaryCount;
+      return {
+        ruleName: acc.ruleName,
+        category: 'Harmonization Rule',
+        totalChanges,
+        affectedRows,
+        fields: Array.from(acc.fields),
+        changes,
+      };
+    })
+    .filter((g) => g.totalChanges > 0)
+    .sort((a, b) => b.totalChanges - a.totalChanges);
+}
 import {
   FlaskConical, Upload, FileSpreadsheet, MapPin, Download,
   Play, Trash2, CheckCircle2, AlertCircle, FileText, ArrowLeft, ArrowRight, Save, Database, Plus, Sparkles, Eye, Zap, X, Check, Pencil, ChevronDown, ChevronUp, GitMerge, Key, Link2, Layers
@@ -394,6 +495,14 @@ function HarmonizationReportCard({
             </div>
           </div>
         </div>
+
+        <RuleImpactBarChart
+          title="Harmonization Rule Impact"
+          subtitle="Click any rule bar to inspect exact before → after data changes"
+          groups={buildHarmonizeRuleGroups(result.fix_log || [])}
+          accentColor="purple"
+          emptyMessage="No rule-level value modifications were recorded in this harmonization run."
+        />
 
         {/* Harmonization Categories Grid */}
         <div className="space-y-2">

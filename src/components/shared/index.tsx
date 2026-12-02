@@ -628,4 +628,6 @@ export function ConfirmModal({
 export { DynamicTransformModal } from './DynamicTransformModal';
 export type { DynamicTransformModalProps } from './DynamicTransformModal';
 export { TargetObjectImportModal } from './TargetObjectImportModal';
+export { RuleImpactBarChart } from './RuleImpactBarChart';
+export type { RuleImpactGroup, RuleChangeDetail } from './RuleImpactBarChart';
 

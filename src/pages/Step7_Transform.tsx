@@ -8,8 +8,86 @@ import { jsPDF } from 'jspdf';
 import {
   PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button,
   StatBox, StatsGrid, DataTable, PageHeader, EmptyState,
-  DynamicTransformModal
+  DynamicTransformModal,
+  RuleImpactBarChart, type RuleImpactGroup, type RuleChangeDetail
 } from '@/components/shared';
+
+function buildTransformRuleGroups(
+  auditLog: any[],
+  transformedRows: Record<string, any>[]
+): RuleImpactGroup[] {
+  if (!Array.isArray(auditLog) || auditLog.length === 0) return [];
+  const GENERIC_RULES = new Set([
+    'FIND_REPLACE',
+    'DYNAMIC_VALUE_REPLACE',
+    'DYNAMIC_COLUMN_OVERRIDE',
+    'DYNAMIC_ROW_EDIT',
+  ]);
+  const sampleRow = transformedRows[0] || {};
+  const pkCol = Object.keys(sampleRow).find((k) =>
+    /^(kunnr|lifnr|matnr|partner|bukrs|customer_number|supplier_number|material_number|.*_id)$/i.test(
+      k.includes('.') ? k.split('.').pop() || k : k
+    )
+  );
+
+  const map = new Map<string, {
+    ruleName: string;
+    category: string;
+    changes: RuleChangeDetail[];
+    rows: Set<string>;
+    fields: Set<string>;
+  }>();
+
+  for (const item of auditLog) {
+    if (!item) continue;
+    const oldStr = String(item.old_value ?? '');
+    const newStr = String(item.new_value ?? '');
+    if (oldStr === newStr) continue;
+
+    const rawCode = String(item.rule_code || '').trim();
+    const field = String(item.field || 'Value').trim();
+    const phase = String(item.phase || 'Transformation').trim();
+    const ruleName =
+      rawCode && GENERIC_RULES.has(rawCode) && field
+        ? `${rawCode} · ${field}`
+        : rawCode || phase;
+
+    let acc = map.get(ruleName);
+    if (!acc) {
+      acc = { ruleName, category: phase, changes: [], rows: new Set(), fields: new Set() };
+      map.set(ruleName, acc);
+    }
+
+    const rowNum = Number(item.row);
+    const rowObj = Number.isFinite(rowNum) && rowNum >= 1 ? transformedRows[rowNum - 1] : undefined;
+    const pkVal =
+      pkCol && rowObj && rowObj[pkCol] != null && String(rowObj[pkCol]).trim() !== ''
+        ? `${pkCol}=${String(rowObj[pkCol])}`
+        : undefined;
+
+    acc.changes.push({
+      row: item.row ?? '—',
+      pk: pkVal,
+      field,
+      oldValue: oldStr,
+      newValue: newStr,
+      phase,
+    });
+    if (item.row != null) acc.rows.add(String(item.row));
+    if (field) acc.fields.add(field);
+  }
+
+  return Array.from(map.values())
+    .map((acc): RuleImpactGroup => ({
+      ruleName: acc.ruleName,
+      category: acc.category,
+      totalChanges: acc.changes.length,
+      affectedRows: acc.rows.size,
+      fields: Array.from(acc.fields),
+      changes: acc.changes,
+    }))
+    .sort((a, b) => b.totalChanges - a.totalChanges);
+}
 import {
   ArrowLeft, ArrowRight, Cog, Download, Upload, FileText, Search,
   ChevronDown, ChevronUp, ChevronLeft, ChevronRight, FileSpreadsheet,
@@ -398,6 +476,14 @@ function TransformationReportCard({
               </div>
             </div>
           </div>
+
+          <RuleImpactBarChart
+            title="Transformation Rule Impact"
+            subtitle="Click any rule bar to inspect exact before → after field value transformations"
+            groups={buildTransformRuleGroups(summary?.audit_log || [], transformedRows || [])}
+            accentColor="violet"
+            emptyMessage="No rule-level field transformations were recorded in this run."
+          />
 
           {/* Transformation Breakdown by Target Table & Field Grid */}
           {Object.keys(fieldGroups).length > 0 && (
