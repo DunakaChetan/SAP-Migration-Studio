@@ -731,7 +731,7 @@ def prepare_dmc_preview(
     mappings_override: Optional[List[Dict[str, Any]]] = None,
     template_bytes: Optional[bytes] = None,
     template_filename: Optional[str] = None,
-    preview_limit: int = 25,
+    preview_limit: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Return UI-ready preview payload containing only final output fields and data."""
     prepared = _build_prepared_export(
@@ -745,7 +745,9 @@ def prepare_dmc_preview(
     )
     prepared.pop("_workbook", None)
     for sheet in prepared["sheets"]:
-        sheet["preview_rows"] = sheet["rows"][:preview_limit]
+        sheet["preview_rows"] = (
+            sheet["rows"][:preview_limit] if preview_limit is not None else sheet["rows"]
+        )
         sheet.pop("rows", None)
     return prepared
 

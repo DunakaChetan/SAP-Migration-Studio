@@ -433,99 +433,6 @@ export function Step8DMCExport() {
               )}
             </div>
           )}
-
-          {/* Populated Migration Sheet Tabs & Final Output Table */}
-          <Card>
-            <CardHeader
-              title="Migration Sheet Preview (Final Output Fields Only)"
-              subtitle={
-                activeSheet
-                  ? `${activeSheet.sheet_name} (${activeSheet.structure}) • ${activeSheet.row_count} row(s) • Showing ${activeSheet.matched_columns.length} populated field(s)`
-                  : 'Run Step 7 transformation to populate SAP Cockpit sheets'
-              }
-            />
-            <CardBody>
-              {hasData && activeSheet ? (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap gap-1.5 border-b border-[var(--border)] pb-2.5">
-                    {prepared!.sheets.map((s) => {
-                      const isActive = s.sheet_name === activeSheet.sheet_name;
-                      const hasBlockers =
-                        s.missing_mandatory.length > 0 ||
-                        Object.keys(s.blank_mandatory_counts).length > 0;
-                      return (
-                        <button
-                          key={s.sheet_name}
-                          type="button"
-                          onClick={() => setActiveSheetName(s.sheet_name)}
-                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-all cursor-pointer flex items-center gap-1.5 ${
-                            isActive
-                              ? 'bg-primary-600 text-white border-primary-600 shadow-xs'
-                              : 'bg-[var(--bg-tertiary)] text-[var(--text-secondary)] border-[var(--border)] hover:border-primary-400'
-                          }`}
-                        >
-                          <span>{s.sheet_name}</span>
-                          <span
-                            className={`font-mono text-[9.5px] px-1.5 py-0.2 rounded ${
-                              isActive ? 'bg-white/20 text-white' : 'bg-[var(--bg-secondary)]'
-                            }`}
-                          >
-                            {s.row_count}
-                          </span>
-                          {hasBlockers && (
-                            <span
-                              className="w-1.5 h-1.5 rounded-full bg-red-400"
-                              title="Missing mandatory (*) field"
-                            />
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {(() => {
-                    const totalPages = Math.max(1, Math.ceil(activeSheet.preview_rows.length / 15));
-                    const currentPage = Math.min(sheetPages[activeSheet.sheet_name] || 1, totalPages);
-                    const paginatedPreviewRows = activeSheet.preview_rows.slice((currentPage - 1) * 15, currentPage * 15);
-                    return (
-                      <div className="rounded-xl border border-[var(--border)] overflow-hidden">
-                        <DataTable
-                          rows={paginatedPreviewRows}
-                          cols={activeCols}
-                          keyCols={activeKeyCols}
-                        />
-                        <TablePaginationFooter
-                          currentPage={currentPage}
-                          totalRows={activeSheet.preview_rows.length}
-                          pageSize={15}
-                          onPageChange={(newPage) => setSheetPages(prev => ({ ...prev, [activeSheet.sheet_name]: newPage }))}
-                          accentColor="teal"
-                        />
-                      </div>
-                    );
-                  })()}
-
-                  <div className="text-[10.5px] text-[var(--text-tertiary)] flex items-center justify-between pt-1">
-                    <span>
-                      Preview buffer: {activeSheet.preview_rows.length} of {activeSheet.row_count} prepared row(s)
-                    </span>
-                    <span>
-                      Note: Downloaded XLSX &amp; XML keep all {prepared!.total_template_sheets} SAP sheets &amp; Rows 1–8 intact.
-                    </span>
-                  </div>
-                </div>
-              ) : (
-                <EmptyState
-                  icon={<Package className="w-10 h-10 text-primary-500" />}
-                  message={
-                    isLoading
-                      ? 'Loading Step 7 transformed data from backend…'
-                      : 'Click Prepare DMC after completing Step 7 transformation'
-                  }
-                />
-              )}
-            </CardBody>
-          </Card>
         </GridCol>
 
         {/* Right Column: Sheet Breakdown & Real SAP Cockpit Instructions */}
@@ -588,6 +495,92 @@ export function Step8DMCExport() {
           </Card>
         </GridCol>
       </PageGrid>
+
+      {/* Full-Width Populated Migration Sheet Preview */}
+      <div className="mt-6">
+        <Card>
+          <CardHeader
+            title="Migration Sheet Preview (Final Output Fields Only)"
+            subtitle={
+              activeSheet
+                ? `${activeSheet.sheet_name} (${activeSheet.structure}) • ${activeSheet.row_count} row(s) • Showing ${activeSheet.matched_columns.length} populated field(s)`
+                : 'Run Step 7 transformation to populate SAP Cockpit sheets'
+            }
+          />
+          <CardBody>
+            {hasData && activeSheet ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap gap-1.5 border-b border-[var(--border)] pb-2.5">
+                  {prepared!.sheets.map((s) => {
+                    const isActive = s.sheet_name === activeSheet.sheet_name;
+                    const hasBlockers =
+                      s.missing_mandatory.length > 0 ||
+                      Object.keys(s.blank_mandatory_counts).length > 0;
+                    return (
+                      <button
+                        key={s.sheet_name}
+                        type="button"
+                        onClick={() => setActiveSheetName(s.sheet_name)}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-all cursor-pointer flex items-center gap-1.5 ${
+                          isActive
+                            ? 'bg-primary-600 text-white border-primary-600 shadow-xs'
+                            : 'bg-[var(--bg-tertiary)] text-[var(--text-secondary)] border-[var(--border)] hover:border-primary-400'
+                        }`}
+                      >
+                        <span>{s.sheet_name}</span>
+                        <span
+                          className={`font-mono text-[9.5px] px-1.5 py-0.2 rounded ${
+                            isActive ? 'bg-white/20 text-white' : 'bg-[var(--bg-secondary)]'
+                          }`}
+                        >
+                          {s.row_count}
+                        </span>
+                        {hasBlockers && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-red-400"
+                            title="Missing mandatory (*) field"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {(() => {
+                  const totalPages = Math.max(1, Math.ceil(activeSheet.preview_rows.length / 15));
+                  const currentPage = Math.min(sheetPages[activeSheet.sheet_name] || 1, totalPages);
+                  const paginatedPreviewRows = activeSheet.preview_rows.slice((currentPage - 1) * 15, currentPage * 15);
+                  return (
+                    <div className="rounded-xl border border-[var(--border)] overflow-hidden">
+                      <DataTable
+                        rows={paginatedPreviewRows}
+                        cols={activeCols}
+                        keyCols={activeKeyCols}
+                      />
+                      <TablePaginationFooter
+                        currentPage={currentPage}
+                        totalRows={activeSheet.preview_rows.length}
+                        pageSize={15}
+                        onPageChange={(newPage) => setSheetPages(prev => ({ ...prev, [activeSheet.sheet_name]: newPage }))}
+                        accentColor="teal"
+                      />
+                    </div>
+                  );
+                })()}
+              </div>
+            ) : (
+              <EmptyState
+                icon={<Package className="w-10 h-10 text-primary-500" />}
+                message={
+                  isLoading
+                    ? 'Loading Step 7 transformed data from backend…'
+                    : 'Click Prepare DMC after completing Step 7 transformation'
+                }
+              />
+            )}
+          </CardBody>
+        </Card>
+      </div>
     </PageLayout>
   );
 }
