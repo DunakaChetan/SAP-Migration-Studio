@@ -1861,56 +1861,6 @@ export function Step6Cleanse() {
                     </div>
                   )}
 
-                  {/* 3. Cleanser Normalization Breakdown */}
-                  {summary.cleanser_fixes?.items && summary.cleanser_fixes.items.length > 0 && (
-                    <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-900/50 bg-[var(--bg-tertiary)]/40 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2 text-[12px] font-bold text-[var(--text-primary)]">
-                          <span>🧹</span>
-                          <span>Cleanser Normalizations</span>
-                          <span className="px-2.5 py-0.5 rounded-full text-[9.5px] font-mono font-bold bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300">
-                            {summary.cleanser_fixes.items.length} applied
-                          </span>
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                        {groupFixItems(summary.cleanser_fixes.items).map((group) => {
-                          const gKey = `cls::${group.rule_code}::${group.field}`;
-                          const isExp = !!expandedGroups[gKey];
-                          const itemsDisp = isExp ? group.items : group.items.slice(0, 3);
-                          return (
-                            <div key={gKey} className="p-3 rounded-lg bg-[var(--bg-primary)] border border-[var(--border)] shadow-sm space-y-2 flex flex-col justify-between">
-                              <div>
-                                <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--border)] mb-2">
-                                  <div className="font-mono text-[11px] font-bold text-[var(--text-primary)] truncate">{group.rule_code}</div>
-                                  <span className="text-[9.5px] px-1.5 py-0.5 rounded font-mono font-bold bg-[var(--bg-tertiary)] text-[var(--text-secondary)] shrink-0 border border-[var(--border)]">{group.count} rows</span>
-                                </div>
-                                {group.field && <div className="text-[10px] text-[var(--text-tertiary)] font-mono mb-2">Field: <strong className="text-[var(--text-primary)]">{group.field}</strong></div>}
-                                <div className="space-y-1 font-mono text-[10px]">
-                                  {itemsDisp.map((item, idx) => (
-                                    <div key={idx} className="flex items-center justify-between p-1.5 rounded bg-[var(--bg-tertiary)]/60 gap-1.5">
-                                      <span className="text-[var(--text-tertiary)] shrink-0 font-bold">Row #{item.row}</span>
-                                      <span className="truncate text-right">
-                                        <span className="line-through text-red-500 opacity-80">{String(item.old || '(empty)').slice(0, 14)}</span>
-                                        <span className="text-[var(--text-tertiary)]"> → </span>
-                                        <span className="text-emerald-600 dark:text-emerald-400 font-bold">{String(item.new).slice(0, 16)}</span>
-                                      </span>
-                                    </div>
-                                  ))}
-                                </div>
-                              </div>
-                              {group.items.length > 3 && (
-                                <button onClick={() => toggleGroup(gKey)} className="w-full text-center text-[10px] font-bold text-emerald-600 dark:text-emerald-400 hover:underline pt-2 border-t border-[var(--border)] flex items-center justify-center gap-1 cursor-pointer">
-                                  {isExp ? <>Show less <ChevronUp className="w-3 h-3" /></> : <>+ {group.items.length - 3} more <ChevronDown className="w-3 h-3" /></>}
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
                   {/* Priority Rule Overrides */}
                   {summary.priority_overrides?.standard_rules_skipped && summary.priority_overrides.standard_rules_skipped.length > 0 && (
                     <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-900/40 bg-amber-50/20 dark:bg-amber-950/10 space-y-1.5">
@@ -1929,78 +1879,6 @@ export function Step6Cleanse() {
                       </div>
                     </div>
                   )}
-
-                  {/* Manual Review Items */}
-                  <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <div className="text-[11.5px] font-bold text-[var(--text-secondary)]">
-                        Manual Review Items / Warnings ({warningList.length})
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          icon={<Download className="w-3.5 h-3.5" />}
-                          onClick={downloadWarnings}
-                          disabled={warningList.length === 0}
-                        >
-                          Download Warning Records
-                        </Button>
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          icon={<Pencil className="w-3.5 h-3.5" />}
-                          onClick={() => {
-                            setManualFixValues({});
-                            setShowFixModal(true);
-                          }}
-                          disabled={warningList.length === 0}
-                          className="bg-amber-600 hover:bg-amber-700 text-white"
-                        >
-                          Fix Warnings
-                        </Button>
-                      </div>
-                    </div>
-
-                    {/* Master Data Safeguard Alert Banner */}
-                    {warningList.some(w => /email|smtp|kunnr|lifnr|name|tax|iban/i.test(w.field) || (w as any).is_master_data_safeguard) && (
-                      <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 flex items-start gap-2.5 text-[11.5px] text-amber-900 dark:text-amber-200 mb-3">
-                        <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
-                        <div>
-                          <span className="font-bold">Master Data Preservation Active:</span> Automated overwrites on core master data (e.g. Email addresses, Customer IDs) were safely prevented to avoid corrupting records. Original values are preserved intact and routed to Manual Review.
-                        </div>
-                      </div>
-                    )}
-
-                    {warningList.length ? (
-                      <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)] p-3 space-y-2 max-h-56 overflow-y-auto">
-                        {warningList.map((warning, i) => {
-                          const isMasterData = /email|smtp|kunnr|lifnr|name|tax|iban/i.test(warning.field) || (warning as any).is_master_data_safeguard;
-                          return (
-                            <div key={i} className="p-2 rounded-lg bg-[var(--bg-primary)] border border-amber-200 dark:border-amber-900/50 flex flex-col gap-1 text-[11px] font-mono">
-                              <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-bold text-amber-700 dark:text-amber-400">{warning.rule_code}</span>
-                                  {isMasterData && (
-                                    <span className="text-[8.5px] font-bold px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
-                                      🛡️ Master Data
-                                    </span>
-                                  )}
-                                </div>
-                                <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">Row #{warning.row}</span>
-                              </div>
-                              <div className="text-[10px] text-[var(--text-tertiary)]">
-                                Field: <strong className="text-[var(--text-primary)]">{warning.field}</strong>
-                              </div>
-                              <div className="text-[10px] text-amber-600 dark:text-amber-500 mt-0.5">{warning.reason || warning.message}</div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <InfoBox variant="success">All rules evaluated cleanly without manual review warnings.</InfoBox>
-                    )}
-                  </div>
                 </CardBody>
               )}
             </Card>
@@ -2008,8 +1886,135 @@ export function Step6Cleanse() {
         </GridCol>
       </PageGrid>
 
-      {/* Full-Width Output Section (Audit Log & Cleansed Data Preview — Same as Step 7 Transform) */}
+      {/* Full-Width Output Section (Normalizations, Manual Review Warnings, Audit Log & Cleansed Data Preview) */}
       <div className="mt-6 space-y-6">
+        {/* Full-Width Cleanser Normalizations Card */}
+        {summary?.cleanser_fixes?.items && summary.cleanser_fixes.items.length > 0 && (
+          <Card>
+            <CardHeader
+              title="Cleanser Normalizations"
+              subtitle={`${summary.cleanser_fixes.items.length} automated normalization fixes applied`}
+              icon={<Sparkles className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />}
+            >
+              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300">
+                {summary.cleanser_fixes.items.length} applied
+              </span>
+            </CardHeader>
+            <CardBody>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {groupFixItems(summary.cleanser_fixes.items).map((group) => {
+                  const gKey = `cls::${group.rule_code}::${group.field}`;
+                  const isExp = !!expandedGroups[gKey];
+                  const itemsDisp = isExp ? group.items : group.items.slice(0, 3);
+                  return (
+                    <div key={gKey} className="p-3 rounded-lg bg-[var(--bg-primary)] border border-[var(--border)] shadow-sm space-y-2 flex flex-col justify-between">
+                      <div>
+                        <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--border)] mb-2">
+                          <div className="font-mono text-[11px] font-bold text-[var(--text-primary)] truncate">{group.rule_code}</div>
+                          <span className="text-[9.5px] px-1.5 py-0.5 rounded font-mono font-bold bg-[var(--bg-tertiary)] text-[var(--text-secondary)] shrink-0 border border-[var(--border)]">{group.count} rows</span>
+                        </div>
+                        {group.field && <div className="text-[10px] text-[var(--text-tertiary)] font-mono mb-2">Field: <strong className="text-[var(--text-primary)]">{group.field}</strong></div>}
+                        <div className="space-y-1 font-mono text-[10px]">
+                          {itemsDisp.map((item, idx) => (
+                            <div key={idx} className="flex items-center justify-between p-1.5 rounded bg-[var(--bg-tertiary)]/60 gap-1.5">
+                              <span className="text-[var(--text-tertiary)] shrink-0 font-bold">Row #{item.row}</span>
+                              <span className="truncate text-right">
+                                <span className="line-through text-red-500 opacity-80">{String(item.old || '(empty)').slice(0, 14)}</span>
+                                <span className="text-[var(--text-tertiary)]"> → </span>
+                                <span className="text-emerald-600 dark:text-emerald-400 font-bold">{String(item.new).slice(0, 16)}</span>
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      {group.items.length > 3 && (
+                        <button onClick={() => toggleGroup(gKey)} className="w-full text-center text-[10px] font-bold text-emerald-600 dark:text-emerald-400 hover:underline pt-2 border-t border-[var(--border)] flex items-center justify-center gap-1 cursor-pointer">
+                          {isExp ? <>Show less <ChevronUp className="w-3 h-3" /></> : <>+ {group.items.length - 3} more <ChevronDown className="w-3 h-3" /></>}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </CardBody>
+          </Card>
+        )}
+
+        {/* Full-Width Manual Review Items / Warnings Card */}
+        {summary && (
+          <Card>
+            <CardHeader
+              title={`Manual Review Items / Warnings (${warningList.length})`}
+              subtitle="Records flagged for manual review or preserved by Master Data Safeguard"
+              icon={<ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400" />}
+            >
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Download className="w-3.5 h-3.5" />}
+                  onClick={downloadWarnings}
+                  disabled={warningList.length === 0}
+                >
+                  Download Warning Records
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={<Pencil className="w-3.5 h-3.5" />}
+                  onClick={() => {
+                    setManualFixValues({});
+                    setShowFixModal(true);
+                  }}
+                  disabled={warningList.length === 0}
+                  className="bg-amber-600 hover:bg-amber-700 text-white"
+                >
+                  Fix Warnings
+                </Button>
+              </div>
+            </CardHeader>
+            <CardBody className="space-y-3">
+              {/* Master Data Safeguard Alert Banner */}
+              {warningList.some(w => /email|smtp|kunnr|lifnr|name|tax|iban/i.test(w.field) || (w as any).is_master_data_safeguard) && (
+                <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/30 flex items-start gap-2.5 text-[11.5px] text-amber-900 dark:text-amber-200">
+                  <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 mt-0.5 shrink-0" />
+                  <div>
+                    <span className="font-bold">Master Data Preservation Active:</span> Automated overwrites on core master data (e.g. Email addresses, Customer IDs) were safely prevented to avoid corrupting records. Original values are preserved intact and routed to Manual Review.
+                  </div>
+                </div>
+              )}
+
+              {warningList.length ? (
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)] p-3 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 max-h-64 overflow-y-auto">
+                  {warningList.map((warning, i) => {
+                    const isMasterData = /email|smtp|kunnr|lifnr|name|tax|iban/i.test(warning.field) || (warning as any).is_master_data_safeguard;
+                    return (
+                      <div key={i} className="p-2.5 rounded-lg bg-[var(--bg-primary)] border border-amber-200 dark:border-amber-900/50 flex flex-col gap-1 text-[11px] font-mono">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-bold text-amber-700 dark:text-amber-400 truncate">{warning.rule_code}</span>
+                            {isMasterData && (
+                              <span className="text-[8.5px] font-bold px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 shrink-0">
+                                🛡️ Master Data
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 shrink-0">Row #{warning.row}</span>
+                        </div>
+                        <div className="text-[10px] text-[var(--text-tertiary)]">
+                          Field: <strong className="text-[var(--text-primary)]">{warning.field}</strong>
+                        </div>
+                        <div className="text-[10px] text-amber-600 dark:text-amber-500 mt-0.5">{warning.reason || warning.message}</div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <InfoBox variant="success">All rules evaluated cleanly without manual review warnings.</InfoBox>
+              )}
+            </CardBody>
+          </Card>
+        )}
         {/* Interactive Audit Log Card */}
         {summary && (
           <Card>
