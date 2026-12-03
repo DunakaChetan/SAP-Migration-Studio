@@ -17,6 +17,7 @@ import {
   CheckCircle2, RotateCw, Lock, AlertCircle, Eye, Check, GitMerge, FileText
 } from 'lucide-react';
 import { saveStagedFilesToDB, loadStagedFilesFromDB, removeStagedFileFromDB, clearAllStagedFilesFromDB } from '@/lib/file-storage';
+import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 
 const SOURCES_CATALOG = [
   { key: 'SAP_ECC', icon: <Database className="w-4 h-4 text-blue-500" />, name: 'SAP ECC 6.0', sub: 'Classic SAP — OData / RFC' },
@@ -33,6 +34,7 @@ export function Step1SourceData() {
   const navigate = useNavigate();
   const { toast } = useToast();
   const { showLoad, hideLoad } = useLoading();
+  const [sourceDataPage, setSourceDataPage] = useState(1);
 
   // Project Management State
   const [projects, setProjects] = useState<any[]>([]);
@@ -2131,33 +2133,44 @@ export function Step1SourceData() {
       {/* ========================================================================= */}
       {/* BOTTOM SECTION: Full Source Data Preview Table                            */}
       {/* ========================================================================= */}
-      {has && (
-        <div className="mt-6">
-          <Card>
-            <CardHeader
-              title="Source Data Preview"
-              subtitle={`${selectedSources.length > 1 ? `${selectedSources.length} Active Sources Ingested` : (selectedSources[0]?.name || state.src)} → ${OBJS[state.obj]?.label || state.obj} | ${state.headers.length} columns`}
-            >
-              <div className="flex items-center gap-2">
-                <Badge variant="neutral">Showing 10 of {state.rawData.length} records</Badge>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<Download className="w-3.5 h-3.5" />}
-                  onClick={() => {
-                    dl(expCSV(state.rawData), 'raw_source_data.csv', 'text/csv');
-                  }}
-                >
-                  Export CSV
-                </Button>
-              </div>
-            </CardHeader>
-            <CardBody>
-              <DataTable rows={state.rawData.slice(0, 10)} cols={state.headers} />
-            </CardBody>
-          </Card>
-        </div>
-      )}
+      {has && (() => {
+        const totalPages = Math.max(1, Math.ceil(state.rawData.length / 15));
+        const currentPage = Math.min(sourceDataPage, totalPages);
+        const paginatedRawRows = state.rawData.slice((currentPage - 1) * 15, currentPage * 15);
+        return (
+          <div className="mt-6">
+            <Card>
+              <CardHeader
+                title="Source Data Preview"
+                subtitle={`${selectedSources.length > 1 ? `${selectedSources.length} Active Sources Ingested` : (selectedSources[0]?.name || state.src)} → ${OBJS[state.obj]?.label || state.obj} | ${state.rawData.length} rows × ${state.headers.length} columns`}
+              >
+                <div className="flex items-center gap-2 ml-auto">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Download className="w-3.5 h-3.5" />}
+                    onClick={() => {
+                      dl(expCSV(state.rawData), 'raw_source_data.csv', 'text/csv');
+                    }}
+                  >
+                    Export CSV
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardBody className="p-0 overflow-hidden">
+                <DataTable rows={paginatedRawRows} cols={state.headers} />
+                <TablePaginationFooter
+                  currentPage={currentPage}
+                  totalRows={state.rawData.length}
+                  pageSize={15}
+                  onPageChange={setSourceDataPage}
+                  accentColor="indigo"
+                />
+              </CardBody>
+            </Card>
+          </div>
+        );
+      })()}
 
       {/* ========================================================================= */}
       {/* MODALS: 10 Sample Records Preview Modal (Non-Transparent Solid Background) */}

@@ -18,6 +18,7 @@ import ReactECharts from 'echarts-for-react';
 import { jsPDF } from 'jspdf';
 import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
+import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 import { OBJS } from '@/data/sap-schemas';
 import { SAMPLE } from '@/data/sample-data';
 
@@ -122,9 +123,10 @@ export function Step3Extract() {
   const [inspectorFilter, setInspectorFilter] = useState<'all' | 'critical' | 'warning'>('all');
   const [openPreviewAccordion, setOpenPreviewAccordion] = useState(true);
 
-  // Table filter state
+  // Table filter & pagination state
   const [selectedTables, setSelectedTables] = useState<Set<string>>(new Set());
   const [keyFilterValue, setKeyFilterValue] = useState('');
+  const [tablePages, setTablePages] = useState<Record<string, number>>({});
 
   // Selected Source Tab State for viewing per-source reports and multiple structure tables
   const [selectedSourceTab, setSelectedSourceTab] = useState<string>('ALL');
@@ -2178,25 +2180,35 @@ export function Step3Extract() {
                         ) : (
                           visibleTables.map((t: any) => {
                             const { columns: tableCols, rows: tableRows } = getTableDisplayData(t, filteredRows, activeMappings);
+                            const totalPages = Math.max(1, Math.ceil(tableRows.length / 15));
+                            const currentPage = Math.min(tablePages[t.table_name] || 1, totalPages);
+                            const paginatedRows = tableRows.slice((currentPage - 1) * 15, currentPage * 15);
                             return (
                               <Card key={t.table_name}>
-                                <CardHeader title={`Extracted Records: ${t.table_name} (${activeSourceTitle})`}>
-                                  <div className="ml-auto flex items-center gap-2">
-                                    <span className="text-[11px] text-[var(--text-secondary)] mr-2 font-mono">
-                                      {tableCols.length} fields · {tableRows.length} rows{keyFilterValue ? ' (filtered)' : ''}
-                                    </span>
-                                    <Button
-                                      variant="secondary"
-                                      size="sm"
-                                      icon={<Download className="w-3 h-3" />}
-                                      onClick={() => dl(expCSV(tableRows), `${activeSourceTitle.replace(/[\s/]+/g, '_').toLowerCase()}_${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_extracted.csv`, 'text/csv')}
-                                    >
-                                      Export {t.table_name}
-                                    </Button>
-                                  </div>
+                                <CardHeader
+                                  title={`Extracted: ${t.table_name} (${activeSourceTitle})`}
+                                  subtitle={`${tableRows.length} rows × ${tableCols.length} columns${keyFilterValue ? ' (filtered)' : ''}`}
+                                >
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    icon={<Download className="w-3 h-3" />}
+                                    onClick={() => dl(expCSV(tableRows), `${activeSourceTitle.replace(/[\s/]+/g, '_').toLowerCase()}_${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_extracted.csv`, 'text/csv')}
+                                    className="ml-auto"
+                                  >
+                                    Export {t.table_name}
+                                  </Button>
                                 </CardHeader>
-                                <CardBody>
-                                  <DataTable rows={tableRows} cols={tableCols} keyCols={allKeyColumns} />
+                                <CardBody className="p-0 overflow-hidden">
+                                  <DataTable rows={paginatedRows} cols={tableCols} keyCols={allKeyColumns} />
+                                  <TablePaginationFooter
+                                    currentPage={currentPage}
+                                    totalRows={tableRows.length}
+                                    pageSize={15}
+                                    onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
+                                    isFiltered={!!keyFilterValue}
+                                    accentColor="cyan"
+                                  />
                                 </CardBody>
                               </Card>
                             );

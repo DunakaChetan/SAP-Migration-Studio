@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
+import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 
 /* ─── Types & Interfaces ─── */
 type Source = 'harmonized' | 'upload';
@@ -310,10 +311,11 @@ export function Step6Cleanse() {
   const [modalExpandedFields, setModalExpandedFields] = useState<Record<string, boolean>>({});
   const [groupBulkInputs, setGroupBulkInputs] = useState<Record<string, string>>({});
 
-  // Table filter state for cleansed output
+  // Table filter & pagination state for cleansed output
   const extractedTables = state.extractedTables || [];
   const [selectedCleanseTables, setSelectedCleanseTables] = useState<Set<string>>(new Set());
   const [cleanseKeyFilter, setCleanseKeyFilter] = useState('');
+  const [tablePages, setTablePages] = useState<Record<string, number>>({});
 
   useEffect(() => {
     if (extractedTables.length > 0) {
@@ -2254,26 +2256,37 @@ export function Step6Cleanse() {
                   ) : (
                     visibleTables.map((t: any) => {
                       const { columns: tableCols, rows: tableRows } = getTableDisplayData(t, filteredRows, state.mapping);
+                      const totalPages = Math.max(1, Math.ceil(tableRows.length / 15));
+                      const currentPage = Math.min(tablePages[t.table_name] || 1, totalPages);
+                      const paginatedRows = tableRows.slice((currentPage - 1) * 15, currentPage * 15);
                       return (
-                        <div key={t.table_name} className="rounded-xl border border-[var(--border)] bg-[var(--bg-primary)] p-4 space-y-3 shadow-xs">
-                          <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-2">
-                              <span className="font-bold text-[12px] text-[var(--text-primary)]">{t.table_name}</span>
-                              <span className="text-[10px] text-[var(--text-tertiary)] font-mono">
-                                ({tableCols.length} columns · {tableRows.length} rows{cleanseKeyFilter ? ' filtered' : ''})
-                              </span>
-                            </div>
+                        <Card key={t.table_name}>
+                          <CardHeader
+                            title={`Cleansed: ${t.table_name}`}
+                            subtitle={`${tableRows.length} rows × ${tableCols.length} columns${cleanseKeyFilter ? ' (filtered)' : ''}`}
+                          >
                             <Button
                               variant="secondary"
                               size="sm"
                               icon={<Download className="w-3 h-3" />}
                               onClick={() => dl(expCSV(tableRows), `${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_cleansed.csv`, 'text/csv')}
+                              className="ml-auto"
                             >
                               Export {t.table_name}
                             </Button>
-                          </div>
-                          <DataTable rows={tableRows.slice(0, 15)} cols={tableCols} keyCols={allKeyColumns} />
-                        </div>
+                          </CardHeader>
+                          <CardBody className="p-0 overflow-hidden">
+                            <DataTable rows={paginatedRows} cols={tableCols} keyCols={allKeyColumns} />
+                            <TablePaginationFooter
+                              currentPage={currentPage}
+                              totalRows={tableRows.length}
+                              pageSize={15}
+                              onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
+                              isFiltered={!!cleanseKeyFilter}
+                              accentColor="violet"
+                            />
+                          </CardBody>
+                        </Card>
                       );
                     })
                   )}

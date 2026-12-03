@@ -2434,7 +2434,8 @@ export function Step4Harmonize() {
                     ) : (
                       visibleTables.map((t: any) => {
                         const { columns: tableCols, rows: tableRows } = getTableDisplayData(t, filteredRows, state.mapping);
-                        const currentPage = tablePages[t.table_name] || 1;
+                        const totalPages = Math.max(1, Math.ceil(tableRows.length / 15));
+                        const currentPage = Math.min(tablePages[t.table_name] || 1, totalPages);
                         const paginatedRows = tableRows.slice((currentPage - 1) * 15, currentPage * 15);
 
                         return (

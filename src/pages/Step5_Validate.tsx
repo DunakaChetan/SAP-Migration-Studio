@@ -7,6 +7,7 @@ import { useLoading } from '@/components/ui/loading-overlay';
 import { OBJS } from '@/data/sap-schemas';
 import { dl } from '@/lib/utils';
 import { PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button, Badge, StatBox, StatsGrid, EmptyState, RuleImpactBarChart, type RuleImpactGroup, type RuleChangeDetail } from '@/components/shared';
+import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 import { ArrowLeft, ArrowRight, Search, Download, Upload, ListChecks, Save, Database, Sparkles, Plus, Trash2, Zap, FileText, Pencil, Check, X, ChevronDown, ChevronUp } from 'lucide-react';
 
 const VALIDATE_API = import.meta.env.VITE_BACKEND_URL;
@@ -92,6 +93,7 @@ export function Step5Validate() {
   const [uploadMeta, setUploadMeta] = useState<{ rows: number; cols: number } | null>(null);
   const [openActiveRulesAccordion, setOpenActiveRulesAccordion] = useState(false);
   const [openResultsAccordion, setOpenResultsAccordion] = useState(false);
+  const [resultsPage, setResultsPage] = useState(1);
 
   // Dynamic Rules State
   const [customPrompts, setCustomPrompts] = useState<string[]>([]);
@@ -948,31 +950,45 @@ export function Step5Validate() {
               </div>
             </CardHeader>
             {openResultsAccordion && (
-              <CardBody>
-                {has ? (
-                  <div className="space-y-1.5">
-                    {state.validated.slice(0, 12).map((v, i) => (
-                      <div key={i} className="grid grid-cols-[80px_1fr_70px] gap-3 items-start px-3 py-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)]/30">
-                        <div>
-                          <div className="font-mono text-[11px] text-primary-600 dark:text-primary-400">#{v.idx + 1}</div>
-                          <div className="text-[9.5px] text-[var(--text-tertiary)] mt-0.5 truncate">
-                            {v.primary_key ? `PK: ${v.primary_key}` : Object.values(v.row || {}).filter(Boolean).slice(0, 2).map(String).join(' · ').slice(0, 28)}
+              <CardBody className={has ? 'p-0 overflow-hidden' : undefined}>
+                {has ? (() => {
+                  const totalPages = Math.max(1, Math.ceil(state.validated.length / 15));
+                  const currentPage = Math.min(resultsPage, totalPages);
+                  const paginatedValidated = state.validated.slice((currentPage - 1) * 15, currentPage * 15);
+                  return (
+                    <>
+                      <div className="p-4 space-y-1.5">
+                        {paginatedValidated.map((v, i) => (
+                          <div key={i} className="grid grid-cols-[80px_1fr_70px] gap-3 items-start px-3 py-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)]/30">
+                            <div>
+                              <div className="font-mono text-[11px] text-primary-600 dark:text-primary-400">#{v.idx + 1}</div>
+                              <div className="text-[9.5px] text-[var(--text-tertiary)] mt-0.5 truncate">
+                                {v.primary_key ? `PK: ${v.primary_key}` : Object.values(v.row || {}).filter(Boolean).slice(0, 2).map(String).join(' · ').slice(0, 28)}
+                              </div>
+                            </div>
+                            <div className="space-y-0.5">
+                              {v.errs.slice(0, 2).map((e, ei) => (
+                                <div key={ei} className="text-[11px] text-red-600 dark:text-red-400">✗ <strong>{e.f}</strong>: {e.m}</div>
+                              ))}
+                              {v.warns.slice(0, 1).map((w, wi) => (
+                                <div key={wi} className="text-[11px] text-amber-600 dark:text-amber-400">⚠ <strong>{w.f}</strong>: {w.m}</div>
+                              ))}
+                              {v.st === 'PASS' && <div className="text-[11px] text-emerald-600 dark:text-emerald-400">✓ All rules passed</div>}
+                            </div>
+                            <Badge variant={v.st === 'ERROR' ? 'red' : v.st === 'WARN' ? 'amber' : 'green'} className="justify-self-end">{v.st}</Badge>
                           </div>
-                        </div>
-                        <div className="space-y-0.5">
-                          {v.errs.slice(0, 2).map((e, ei) => (
-                            <div key={ei} className="text-[11px] text-red-600 dark:text-red-400">✗ <strong>{e.f}</strong>: {e.m}</div>
-                          ))}
-                          {v.warns.slice(0, 1).map((w, wi) => (
-                            <div key={wi} className="text-[11px] text-amber-600 dark:text-amber-400">⚠ <strong>{w.f}</strong>: {w.m}</div>
-                          ))}
-                          {v.st === 'PASS' && <div className="text-[11px] text-emerald-600 dark:text-emerald-400">✓ All rules passed</div>}
-                        </div>
-                        <Badge variant={v.st === 'ERROR' ? 'red' : v.st === 'WARN' ? 'amber' : 'green'} className="justify-self-end">{v.st}</Badge>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                ) : (
+                      <TablePaginationFooter
+                        currentPage={currentPage}
+                        totalRows={state.validated.length}
+                        pageSize={15}
+                        onPageChange={setResultsPage}
+                        accentColor="violet"
+                      />
+                    </>
+                  );
+                })() : (
                   <EmptyState icon={<Search className="w-10 h-10 text-primary-500" />} message="Run validation to check field rules" />
                 )}
               </CardBody>

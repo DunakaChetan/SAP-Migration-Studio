@@ -30,6 +30,7 @@ import {
   XCircle,
   RefreshCw,
 } from 'lucide-react';
+import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 
 const API_BASE = (import.meta.env.VITE_BACKEND_URL || '').replace(/\/+$/, '');
 
@@ -96,6 +97,7 @@ export function Step8DMCExport() {
 
   const [prepared, setPrepared] = useState<DMCPrepareResponse | null>(null);
   const [activeSheetName, setActiveSheetName] = useState<string>('');
+  const [sheetPages, setSheetPages] = useState<Record<string, number>>({});
   const [isLoading, setIsLoading] = useState(false);
   const [downloadingFmt, setDownloadingFmt] = useState<'xlsx' | 'xml' | null>(null);
 
@@ -481,15 +483,31 @@ export function Step8DMCExport() {
                     })}
                   </div>
 
-                  <DataTable
-                    rows={activeSheet.preview_rows}
-                    cols={activeCols}
-                    keyCols={activeKeyCols}
-                  />
+                  {(() => {
+                    const totalPages = Math.max(1, Math.ceil(activeSheet.preview_rows.length / 15));
+                    const currentPage = Math.min(sheetPages[activeSheet.sheet_name] || 1, totalPages);
+                    const paginatedPreviewRows = activeSheet.preview_rows.slice((currentPage - 1) * 15, currentPage * 15);
+                    return (
+                      <div className="rounded-xl border border-[var(--border)] overflow-hidden">
+                        <DataTable
+                          rows={paginatedPreviewRows}
+                          cols={activeCols}
+                          keyCols={activeKeyCols}
+                        />
+                        <TablePaginationFooter
+                          currentPage={currentPage}
+                          totalRows={activeSheet.preview_rows.length}
+                          pageSize={15}
+                          onPageChange={(newPage) => setSheetPages(prev => ({ ...prev, [activeSheet.sheet_name]: newPage }))}
+                          accentColor="teal"
+                        />
+                      </div>
+                    );
+                  })()}
 
                   <div className="text-[10.5px] text-[var(--text-tertiary)] flex items-center justify-between pt-1">
                     <span>
-                      Showing up to {activeSheet.preview_rows.length} of {activeSheet.row_count} prepared row(s)
+                      Preview buffer: {activeSheet.preview_rows.length} of {activeSheet.row_count} prepared row(s)
                     </span>
                     <span>
                       Note: Downloaded XLSX &amp; XML keep all {prepared!.total_template_sheets} SAP sheets &amp; Rows 1–8 intact.
