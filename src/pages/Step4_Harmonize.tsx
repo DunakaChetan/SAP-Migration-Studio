@@ -388,37 +388,6 @@ function HarmonizationReportCard({
     sourceCounts[src] = (sourceCounts[src] || 0) + 1;
   });
 
-  const categories = [
-    {
-      title: 'Dedup & Filtering',
-      icon: '🗑️',
-      items: fixLog.filter((l) => l.includes('[Dedup]') || l.includes('[EmptyFilter]') || l.includes('[HeaderCleanup]')),
-    },
-    {
-      title: 'Country, Currency & Code Conversions',
-      icon: '🌍',
-      items: fixLog.filter((l) =>
-        l.includes('[Country→ISO]') ||
-        l.includes('[Currency→ISO]')
-      ),
-    },
-    {
-      title: 'Date & Phone Formatting',
-      icon: '📅',
-      items: fixLog.filter((l) => l.includes('[Date→YYYYMMDD]') || l.includes('[PhoneClean]')),
-    },
-    {
-      title: 'Text & Field Adjustments',
-      icon: '✂️',
-      items: fixLog.filter((l) => l.includes('[WhitespaceTrim]') || l.includes('[UPPER]') || l.includes('[Pad10]') || l.includes('[Trim]') || l.includes('[Transform:')),
-    },
-    {
-      title: 'Dynamic AI & Fallback Rules',
-      icon: '⚡',
-      items: fixLog.filter((l) => l.includes('[DynamicAI]')),
-    },
-  ];
-
   const totalFixEvents = fixLog.filter(
     (l) => l.startsWith('[') && !l.includes('[Init]') && !l.includes('[ColumnNaming]') && !l.includes('[Mapping]') && !l.includes('[Merge]')
   ).length;
@@ -503,35 +472,6 @@ function HarmonizationReportCard({
           accentColor="purple"
           emptyMessage="No rule-level value modifications were recorded in this harmonization run."
         />
-
-        {/* Harmonization Categories Grid */}
-        <div className="space-y-2">
-          <div className="text-[11.5px] font-bold text-[var(--text-primary)]">
-            Harmonization Breakdown
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            {categories.filter(c => c.items.length > 0).map((cat, i) => (
-              <div key={i} className="p-3 rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)]/40 space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] font-bold text-[var(--text-primary)]">
-                  <span className="flex items-center gap-1.5">
-                    <span>{cat.icon}</span>
-                    <span>{cat.title}</span>
-                  </span>
-                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-tertiary)] text-[9.5px] font-bold text-purple-600 dark:text-purple-400 border border-[var(--border)]">
-                    {cat.items.length} events
-                  </span>
-                </div>
-                <div className="space-y-1 max-h-[100px] overflow-y-auto scrollbar-thin scrollbar-thumb-[var(--border)] scrollbar-track-transparent pr-1">
-                  {cat.items.map((item, idx) => (
-                    <div key={idx} className="text-[10px] text-[var(--text-secondary)] font-mono truncate bg-[var(--bg-primary)]/50 px-2 py-0.5 rounded">
-                      {item}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
 
         {/* Expandable Full Audit Log */}
         <div className="pt-2 border-t border-[var(--border)] flex items-center justify-between">

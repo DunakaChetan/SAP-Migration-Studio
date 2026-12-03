@@ -34,12 +34,22 @@ interface RuleImpactBarChartProps {
   title?: string;
   subtitle?: string;
   groups: RuleImpactGroup[];
-  accentColor?: 'purple' | 'violet' | 'emerald';
+  accentColor?: 'purple' | 'violet' | 'emerald' | 'amber';
   emptyMessage?: string;
+  metricPrimaryLabel?: string;
+  tooltipMetricLabel?: string;
+  tooltipActionLabel?: string;
+  unitNoun?: string;
+  unitSingular?: string;
+  dialogTitlePrefix?: string;
+  summaryTitle?: string;
+  beforeColLabel?: string;
+  afterColLabel?: string;
+  strikeBefore?: boolean;
 }
 
 const ACCENT_PALETTES: Record<
-  'purple' | 'violet' | 'emerald',
+  'purple' | 'violet' | 'emerald' | 'amber',
   {
     bar: string;
     barHover: string;
@@ -73,6 +83,14 @@ const ACCENT_PALETTES: Record<
     headerIcon: 'text-emerald-600 dark:text-emerald-400',
     shadow: 'rgba(5, 150, 105, 0.22)',
   },
+  amber: {
+    bar: '#d97706',
+    barHover: '#b45309',
+    activeTab: 'bg-amber-600 text-white shadow-xs',
+    badge: 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+    headerIcon: 'text-amber-600 dark:text-amber-400',
+    shadow: 'rgba(217, 119, 6, 0.22)',
+  },
 };
 
 const FRIENDLY_RULE_LABELS: Record<string, string> = {
@@ -101,6 +119,16 @@ export function RuleImpactBarChart({
   groups,
   accentColor = 'violet',
   emptyMessage = 'No rule-based data changes recorded yet.',
+  metricPrimaryLabel = 'Total Changes',
+  tooltipMetricLabel = 'Data Changes',
+  tooltipActionLabel = 'Click bar to view changed values →',
+  unitNoun = 'changes',
+  unitSingular = 'data change(s)',
+  dialogTitlePrefix = 'Rule Changes',
+  summaryTitle = 'Value Conversion Summary (Before → After)',
+  beforeColLabel = 'Before (Original)',
+  afterColLabel = 'After (Updated)',
+  strikeBefore = true,
 }: RuleImpactBarChartProps) {
   const [selectedRule, setSelectedRule] = useState<RuleImpactGroup | null>(null);
   const [metricMode, setMetricMode] = useState<'changes' | 'rows'>('changes');
@@ -204,7 +232,7 @@ export function RuleImpactBarChart({
               <div style="font-weight:600;color:${strong};font-size:12.5px;margin-bottom:2px">${displayName}</div>
               ${displayName !== g.ruleName ? `<div style="font-size:10px;color:${muted};font-family:monospace;margin-bottom:6px">${g.ruleName}</div>` : `<div style="margin-bottom:6px"></div>`}
               <div style="display:flex;justify-content:space-between;gap:16px;font-size:11.5px;margin:3px 0">
-                <span style="color:${muted}">Data Changes</span>
+                <span style="color:${muted}">${tooltipMetricLabel}</span>
                 <strong style="color:${strong};font-variant-numeric:tabular-nums">${g.totalChanges.toLocaleString()}</strong>
               </div>
               <div style="display:flex;justify-content:space-between;gap:16px;font-size:11.5px;margin:3px 0">
@@ -216,7 +244,7 @@ export function RuleImpactBarChart({
                 <span style="color:${strong};font-family:monospace">${fieldPreview}</span>
               </div>
               <div style="margin-top:8px;padding-top:6px;border-top:1px solid ${divider};font-size:10.5px;font-weight:500;color:${palette.bar}">
-                Click bar to view changed values →
+                ${tooltipActionLabel}
               </div>
             </div>
           `;
@@ -263,7 +291,7 @@ export function RuleImpactBarChart({
       },
       series: [
         {
-          name: metricMode === 'rows' ? 'Affected Rows' : 'Data Changes',
+          name: metricMode === 'rows' ? 'Affected Rows' : tooltipMetricLabel,
           type: 'bar',
           barWidth: '58%',
           barCategoryGap: '30%',
@@ -295,7 +323,7 @@ export function RuleImpactBarChart({
         },
       ],
     };
-  }, [sortedGroups, metricMode, palette, isDark]);
+  }, [sortedGroups, metricMode, palette, isDark, tooltipMetricLabel, tooltipActionLabel]);
 
   const onChartEvents = useMemo(
     () => ({
@@ -397,7 +425,7 @@ export function RuleImpactBarChart({
             <div className="flex items-center gap-2 flex-wrap">
               <h4 className="text-[13px] font-semibold text-[var(--text-primary)]">{title}</h4>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[var(--bg-tertiary)] text-[var(--text-secondary)] border border-[var(--border)]">
-                {sortedGroups.length} {sortedGroups.length === 1 ? 'rule' : 'rules'} · {totalMetricSum.toLocaleString()} {metricMode === 'rows' ? 'rows' : 'changes'}
+                {sortedGroups.length} {sortedGroups.length === 1 ? 'rule' : 'rules'} · {totalMetricSum.toLocaleString()} {metricMode === 'rows' ? 'rows' : unitNoun}
               </span>
             </div>
             <div className="text-[11px] text-[var(--text-tertiary)] flex items-center gap-1 mt-0.5">
@@ -417,7 +445,7 @@ export function RuleImpactBarChart({
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
             }`}
           >
-            Total Changes
+            {metricPrimaryLabel}
           </button>
           <button
             type="button"
@@ -458,7 +486,7 @@ export function RuleImpactBarChart({
                 <div className="flex items-center gap-2 flex-wrap">
                   <BarChart3 className={`w-4 h-4 shrink-0 ${palette.headerIcon}`} />
                   <h3 className="text-[15px] font-bold text-[var(--text-primary)] truncate">
-                    Rule Changes: {selectedRule.ruleName}
+                    {dialogTitlePrefix}: {selectedRule.ruleName}
                   </h3>
                   {selectedRule.category && (
                     <span className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold ${palette.badge}`}>
@@ -468,7 +496,7 @@ export function RuleImpactBarChart({
                 </div>
                 <div className="flex flex-wrap items-center gap-3 mt-1 text-[11px] text-[var(--text-tertiary)] font-mono">
                   <span>
-                    <strong className="text-[var(--text-primary)]">{selectedRule.totalChanges}</strong> data change(s)
+                    <strong className="text-[var(--text-primary)]">{selectedRule.totalChanges}</strong> {unitSingular}
                   </span>
                   <span>•</span>
                   <span>
@@ -513,7 +541,7 @@ export function RuleImpactBarChart({
               {uniqueTransitions.length > 0 && (
                 <div className="space-y-1.5">
                   <div className="text-[10.5px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">
-                    Value Conversion Summary (Before → After)
+                    {summaryTitle}
                   </div>
                   <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto scrollbar-thin pr-1">
                     {uniqueTransitions.slice(0, 30).map((t, i) => (
@@ -522,7 +550,7 @@ export function RuleImpactBarChart({
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] font-mono text-[10.5px]"
                       >
                         <span className="text-[var(--text-tertiary)] font-bold">{t.field}:</span>
-                        <span className="line-through text-red-500 max-w-[140px] truncate">
+                        <span className={`${strikeBefore ? 'line-through ' : ''}text-red-500 max-w-[140px] truncate`}>
                           {t.oldValue || '(empty)'}
                         </span>
                         <span className="text-[var(--text-tertiary)]">→</span>
@@ -561,8 +589,8 @@ export function RuleImpactBarChart({
                       <tr>
                         <th className="py-2.5 px-3">Row #</th>
                         <th className="py-2.5 px-3">Field</th>
-                        <th className="py-2.5 px-3">Before (Original)</th>
-                        <th className="py-2.5 px-3">After (Updated)</th>
+                        <th className="py-2.5 px-3">{beforeColLabel}</th>
+                        <th className="py-2.5 px-3">{afterColLabel}</th>
                         <th className="py-2.5 px-3">Details / Key</th>
                       </tr>
                     </thead>
@@ -576,7 +604,7 @@ export function RuleImpactBarChart({
                             {item.field || 'General'}
                           </td>
                           <td className="py-2 px-3">
-                            <span className="px-1.5 py-0.5 rounded bg-red-500/10 text-red-600 dark:text-red-400 line-through break-all">
+                            <span className={`px-1.5 py-0.5 rounded bg-red-500/10 text-red-600 dark:text-red-400 ${strikeBefore ? 'line-through ' : ''}break-all`}>
                               {item.oldValue || '(empty)'}
                             </span>
                           </td>

@@ -9,7 +9,7 @@ import {
   StatBox, StatsGrid, DataTable, PageHeader, EmptyState
 } from '@/components/shared';
 import {
-  ArrowLeft, ArrowRight, Zap, Download, ClipboardList,
+  ArrowLeft, ArrowRight, Zap, Download,
   UploadCloud, AlertTriangle, Activity, CheckCircle, Save,
   BarChart2, ShieldAlert, Search, FileSpreadsheet, Layers, ChevronDown, ChevronUp,
   RefreshCw, CheckCircle2, Eye, Filter, X, FileText, AlertCircle, Key, Database, Columns3
@@ -2036,18 +2036,8 @@ export function Step3Extract() {
                   </div>
                 </div>
 
-                {/* BOTTOM FULL-WIDTH: Exec Summary, Risks, Actions */}
+                {/* BOTTOM FULL-WIDTH: Risks, Actions */}
                 <div className="flex flex-col gap-4 mt-5">
-
-                  {/* Executive Summary Card */}
-                  <div className="bg-[var(--bg-primary)] border border-[var(--border)] rounded-xl p-4 shadow-sm">
-                    <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-[var(--text-primary)] mb-2.5">
-                      <ClipboardList className="w-4 h-4 text-indigo-500" /> {aiSummary ? 'AI Executive Summary' : 'Executive Summary'}
-                    </div>
-                    <p className="text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                      {aiSummary?.executive_summary || aiSummary?.summary || reportMetrics.summary}
-                    </p>
-                  </div>
 
                   {/* Critical Migration Risks */}
                   {((aiSummary?.critical_warnings || aiSummary?.warnings || reportMetrics.warnings) || []).length > 0 && (

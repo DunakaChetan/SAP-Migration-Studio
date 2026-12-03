@@ -6,7 +6,7 @@ import { useToast } from '@/components/ui/toast';
 import { useLoading } from '@/components/ui/loading-overlay';
 import { OBJS } from '@/data/sap-schemas';
 import { dl } from '@/lib/utils';
-import { PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button, Badge, StatBox, StatsGrid, EmptyState } from '@/components/shared';
+import { PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button, Badge, StatBox, StatsGrid, EmptyState, RuleImpactBarChart, type RuleImpactGroup, type RuleChangeDetail } from '@/components/shared';
 import { ArrowLeft, ArrowRight, Search, Download, Upload, ListChecks, Save, Database, Sparkles, Plus, Trash2, Zap, FileText, Pencil, Check, X, ChevronDown, ChevronUp } from 'lucide-react';
 
 const VALIDATE_API = import.meta.env.VITE_BACKEND_URL;
@@ -28,6 +28,51 @@ interface RuleReport {
   failCount: number;
   passCount: number;
   failures: RuleFailure[];
+}
+
+function buildValidationRuleGroups(
+  report: RuleReport[],
+  validated: Array<{ idx: number; primary_key?: string; row?: Record<string, unknown> }>
+): RuleImpactGroup[] {
+  if (!Array.isArray(report) || report.length === 0) return [];
+  const rowByIdx = new Map<number, { primary_key?: string; row?: Record<string, unknown> }>();
+  (validated || []).forEach((v) => {
+    if (v && typeof v.idx === 'number') rowByIdx.set(v.idx, v);
+  });
+
+  return report
+    .filter((r) => (r.failCount ?? r.failures?.length ?? 0) > 0)
+    .map((r): RuleImpactGroup => {
+      const failures = r.failures || [];
+      const rowSet = new Set<string>();
+      const fieldSet = new Set<string>();
+      const changes: RuleChangeDetail[] = failures.map((f) => {
+        if (f.idx !== undefined && f.idx !== null) rowSet.add(String(f.idx));
+        const fld = f.field || 'General';
+        fieldSet.add(fld);
+        const entry = rowByIdx.get(f.idx);
+        const pk = entry?.primary_key ? `PK=${entry.primary_key}` : undefined;
+        return {
+          row: typeof f.idx === 'number' ? f.idx + 1 : '—',
+          pk,
+          field: fld,
+          oldValue: String(f.value ?? '').trim() || '(empty)',
+          newValue: `[${f.severity || 'ERROR'}] ${f.message || r.description || 'Validation Failed'}`,
+          phase: r.is_dynamic ? 'AI Dynamic Rule' : 'Standard SAP Rule',
+          details: f.message,
+        };
+      });
+
+      return {
+        ruleName: r.label || r.rule,
+        category: r.is_dynamic ? 'AI Dynamic Rule' : 'Standard SAP Rule',
+        totalChanges: r.failCount ?? changes.length,
+        affectedRows: rowSet.size || r.failCount || changes.length,
+        fields: Array.from(fieldSet),
+        changes,
+      };
+    })
+    .sort((a, b) => b.totalChanges - a.totalChanges);
 }
 
 type Source = 'harmonized' | 'upload';
@@ -803,6 +848,28 @@ export function Step5Validate() {
               <StatBox value={wR} label="WARNINGS" subtitle="Review needed" color="var(--color-warning)" />
               <StatBox value={state.validated.length} label="Total" color="var(--color-primary-500)" />
             </StatsGrid>
+          )}
+
+          {report.length > 0 && (
+            <div className="mb-4">
+              <RuleImpactBarChart
+                title="Validation Failures by Rule"
+                subtitle="Click any rule bar to inspect failing records, field values, and error details"
+                groups={buildValidationRuleGroups(report, state.validated || [])}
+                accentColor="amber"
+                emptyMessage="All executed validation rules passed with 0 failures!"
+                metricPrimaryLabel="Total Failures"
+                tooltipMetricLabel="Failures"
+                tooltipActionLabel="Click bar to inspect failing records →"
+                unitNoun="failures"
+                unitSingular="validation failure(s)"
+                dialogTitlePrefix="Validation Failures"
+                summaryTitle="Failure Pattern Summary (Current Value → Issue)"
+                beforeColLabel="Current / Invalid Value"
+                afterColLabel="Validation Issue"
+                strikeBefore={false}
+              />
+            </div>
           )}
 
           {report.length > 0 && (

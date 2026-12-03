@@ -12,17 +12,43 @@ import {
   RuleImpactBarChart, type RuleImpactGroup, type RuleChangeDetail
 } from '@/components/shared';
 
+const TRANSFORM_RULE_LABELS: Record<string, string> = {
+  FIND_REPLACE: 'Value Mapping',
+  DYNAMIC_VALUE_REPLACE: 'Value Replace',
+  DYNAMIC_COLUMN_OVERRIDE: 'Set Column',
+  DYNAMIC_ROW_EDIT: 'Row Edit',
+  DYNAMIC_UPPER: 'Uppercase',
+  DYNAMIC_LOWER: 'Lowercase',
+  DYNAMIC_TITLE: 'Title Case',
+  DYNAMIC_TRIM: 'Trim Spaces',
+  DYNAMIC_PREFIX: 'Add Prefix',
+  DYNAMIC_SUFFIX: 'Add Suffix',
+  DYNAMIC_DEFAULT_IF_EMPTY: 'Default Value',
+  AI_PYTHON_TRANSFORM: 'AI Rule',
+};
+
+function formatTransformRuleName(rawCode: string, field: string, phase: string): string {
+  const shortField = field.includes('.') ? (field.split('.').pop() || field) : field;
+  const friendlyBase = TRANSFORM_RULE_LABELS[rawCode];
+  if (friendlyBase) {
+    return shortField && shortField !== 'Value' ? `${friendlyBase} · ${shortField}` : friendlyBase;
+  }
+  if (rawCode) {
+    const cleaned = rawCode
+      .replace(/^DYNAMIC_/, '')
+      .replace(/_/g, ' ')
+      .toLowerCase()
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+    return shortField && shortField !== 'Value' ? `${cleaned} · ${shortField}` : cleaned;
+  }
+  return phase;
+}
+
 function buildTransformRuleGroups(
   auditLog: any[],
   transformedRows: Record<string, any>[]
 ): RuleImpactGroup[] {
   if (!Array.isArray(auditLog) || auditLog.length === 0) return [];
-  const GENERIC_RULES = new Set([
-    'FIND_REPLACE',
-    'DYNAMIC_VALUE_REPLACE',
-    'DYNAMIC_COLUMN_OVERRIDE',
-    'DYNAMIC_ROW_EDIT',
-  ]);
   const sampleRow = transformedRows[0] || {};
   const pkCol = Object.keys(sampleRow).find((k) =>
     /^(kunnr|lifnr|matnr|partner|bukrs|customer_number|supplier_number|material_number|.*_id)$/i.test(
@@ -47,10 +73,7 @@ function buildTransformRuleGroups(
     const rawCode = String(item.rule_code || '').trim();
     const field = String(item.field || 'Value').trim();
     const phase = String(item.phase || 'Transformation').trim();
-    const ruleName =
-      rawCode && GENERIC_RULES.has(rawCode) && field
-        ? `${rawCode} · ${field}`
-        : rawCode || phase;
+    const ruleName = formatTransformRuleName(rawCode, field, phase);
 
     let acc = map.get(ruleName);
     if (!acc) {

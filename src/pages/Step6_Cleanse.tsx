@@ -139,6 +139,69 @@ function formatCsvVal(val: unknown): string {
   return `"${v.replace(/"/g, '""')}"`;
 }
 
+const CLEANSE_RULE_LABELS: Record<string, string> = {
+  CL_TRIM_WHITESPACE: 'Trim Whitespace',
+  CL_COUNTRY_TO_ISO: 'Country to ISO',
+  CL_CURRENCY_TO_ISO: 'Currency to ISO',
+  CL_PAYMENT_TERMS_TO_SAP: 'Payment Terms',
+  CL_PAD_NUMERIC_IDENTIFIER: 'Pad Numeric IDs',
+  CL_UPPERCASE_CODE_FIELDS: 'Uppercase Codes',
+  CL_CLEAN_TAX_NUMBER: 'Clean Tax Numbers',
+  CL_FILL_EMPTY_FIELDS: 'Fill Empty Fields',
+  REQUIRED_FIELDS: 'Required Fields Fix',
+  VAL_REQUIRED_FIELDS: 'Required Fields Fix',
+  NUMERIC_ID: 'Numeric ID Fix',
+  VAL_NUMERIC_IDENTIFIER_FORMAT: 'Numeric ID Fix',
+  COUNTRY_ISO: 'Country Format Fix',
+  VAL_COUNTRY_CODE_FORMAT: 'Country Format Fix',
+  CURRENCY_ISO: 'Currency Format Fix',
+  VAL_CURRENCY_CODE_FORMAT: 'Currency Format Fix',
+  EMAIL_FORMAT: 'Email Format Fix',
+  VAL_EMAIL_ADDRESS_FORMAT: 'Email Format Fix',
+  DATE_FORMAT: 'Date Format Fix',
+  VAL_DATE_YYYYMMDD_FORMAT: 'Date Format Fix',
+  FIELD_LENGTH: 'Field Length Trim',
+  VAL_FIELD_LENGTH: 'Field Length Trim',
+  MANUAL_OVERRIDE: 'Manual Override',
+};
+
+function formatCleanseRuleName(
+  rawCode: string,
+  field: string,
+  category: string,
+  standardRules: StandardRuleState[],
+  dynamicSources: Array<{ id?: string; label?: string; prompt?: string }>
+): string {
+  const code = (rawCode || '').trim();
+  const shortField = field && field !== 'Value' ? (field.includes('.') ? field.split('.').pop() || field : field) : '';
+
+  if (code) {
+    const stdMatch = standardRules.find((r) => r.code === code);
+    if (stdMatch?.name) return stdMatch.name;
+
+    if (CLEANSE_RULE_LABELS[code]) return CLEANSE_RULE_LABELS[code];
+
+    const dynMatch = dynamicSources.find((r) => r.id && r.id === code);
+    if (dynMatch) {
+      const text = (dynMatch.label || dynMatch.prompt || '').trim();
+      if (text) return text.length > 26 ? `${text.slice(0, 24)}…` : text;
+    }
+
+    if (/^DYNAMIC_[A-Za-z0-9_]+$/i.test(code)) {
+      return shortField ? `AI Rule · ${shortField}` : 'AI Dynamic Rule';
+    }
+
+    const cleaned = code
+      .replace(/^(CL|VAL|DYNAMIC)_/i, '')
+      .replace(/_/g, ' ')
+      .toLowerCase()
+      .replace(/\b\w/g, (c) => c.toUpperCase());
+    return cleaned;
+  }
+
+  return shortField ? `${category} · ${shortField}` : category;
+}
+
 function exportAuditLogCSV(summary: CleanserSummary, projectName: string, targetObject: string): string {
   const timestamp = new Date().toISOString();
   const lines = [
@@ -1633,6 +1696,7 @@ export function Step6Cleanse() {
                       ];
                       const pkCols = cleanedRows.length > 0 ? detectKeyColumns(Object.keys(cleanedRows[0] || {})) : [];
                       const primaryKeyCol = pkCols[0];
+                      const dynamicLookup = [...(cleanserDynamicRules || []), ...((state.dynamicRules as any[]) || [])];
                       const map = new Map<string, {
                         ruleName: string;
                         category: string;
@@ -1647,7 +1711,14 @@ export function Step6Cleanse() {
                           const oldStr = String(item.old ?? '');
                           const newStr = String(item.new ?? '');
                           if (oldStr === newStr) continue;
-                          const ruleName = (item.rule_code && String(item.rule_code).trim()) || `${bucket.category} (${item.field || 'Value'})`;
+                          const field = item.field || 'Value';
+                          const ruleName = formatCleanseRuleName(
+                            String(item.rule_code || ''),
+                            field,
+                            bucket.category,
+                            standardRules,
+                            dynamicLookup
+                          );
                           let acc = map.get(ruleName);
                           if (!acc) {
                             acc = { ruleName, category: bucket.category, changes: [], rows: new Set(), fields: new Set() };
@@ -1658,7 +1729,6 @@ export function Step6Cleanse() {
                           const pkVal = primaryKeyCol && rowObj && rowObj[primaryKeyCol] != null && String(rowObj[primaryKeyCol]).trim() !== ''
                             ? `${primaryKeyCol}=${String(rowObj[primaryKeyCol])}`
                             : undefined;
-                          const field = item.field || 'Value';
                           acc.changes.push({
                             row: item.row ?? '—',
                             pk: pkVal,
