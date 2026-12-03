@@ -215,12 +215,12 @@ export function Step3Extract() {
 
   const has = activeRows.length > 0 || activeTables.length > 0;
 
-  // Initialize selectedTables when activeTables change
+  // Initialize selectedTables with the first table by default when activeTables change
   useEffect(() => {
     if (activeTables.length > 0) {
-      setSelectedTables(new Set(activeTables.map((t: any) => t.table_name)));
+      setSelectedTables(new Set([activeTables[0].table_name]));
     }
-  }, [activeTables]);
+  }, [activeTables.length, activeTables[0]?.table_name]);
 
   // Auto-hydrate EDA stats and tables if state has extracted data but missing metrics on page switch
   useEffect(() => {

@@ -706,12 +706,14 @@ export function Step7Transform() {
   const isMappingAllActive = mappingRules.length > 0 && mappingRules.every(r => (r.active !== false && r.enabled !== false));
   const mappingActiveCount = mappingRules.filter(r => (r.active !== false && r.enabled !== false)).length;
 
-  // Initialize selectedOutputTables when extractedTables are available
+  // Initialize selectedOutputTables with the first table by default when extractedTables are available
   useEffect(() => {
     if (extractedTables.length > 0) {
-      setSelectedOutputTables(new Set(extractedTables.map((t: any) => t.table_name)));
+      setSelectedOutputTables(new Set([extractedTables[0].table_name]));
+    } else {
+      setSelectedOutputTables(new Set(['Transformed Output']));
     }
-  }, [extractedTables.length]);
+  }, [extractedTables.length, extractedTables[0]?.table_name]);
 
   // Compute all available unique fields across extractedTables, cleaned rows, and transformed rows
   const allAvailableFields = useMemo(() => {

@@ -317,9 +317,11 @@ export function Step6Cleanse() {
 
   useEffect(() => {
     if (extractedTables.length > 0) {
-      setSelectedCleanseTables(new Set(extractedTables.map((t: any) => t.table_name)));
+      setSelectedCleanseTables(new Set([extractedTables[0].table_name]));
+    } else {
+      setSelectedCleanseTables(new Set(['Cleansed Records']));
     }
-  }, [extractedTables.length]);
+  }, [extractedTables.length, extractedTables[0]?.table_name]);
 
   const csvInputRef = useRef<HTMLInputElement>(null);
   const valCsvInputRef = useRef<HTMLInputElement>(null);

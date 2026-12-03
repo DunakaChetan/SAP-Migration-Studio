@@ -1046,12 +1046,14 @@ export function Step4Harmonize() {
   const [tablePages, setTablePages] = useState<Record<string, number>>({});
   const extractedTables = state.extractedTables || [];
 
-  // Initialize selectedOutputTables when extractedTables are available
+  // Initialize selectedOutputTables with the first table by default when extractedTables are available
   useEffect(() => {
     if (extractedTables.length > 0) {
-      setSelectedOutputTables(new Set(extractedTables.map((t: any) => t.table_name)));
+      setSelectedOutputTables(new Set([extractedTables[0].table_name]));
+    } else {
+      setSelectedOutputTables(new Set(['Harmonized Output']));
     }
-  }, [extractedTables.length]);
+  }, [extractedTables.length, extractedTables[0]?.table_name]);
 
   // Editable Rule Config (Inline box per rule)
   const [ruleConfig, setRuleConfig] = useState<Record<string, RuleItemConfig>>({ ...DEFAULT_RULE_CONFIG });
