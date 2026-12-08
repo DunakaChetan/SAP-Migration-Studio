@@ -2,6 +2,7 @@ import json
 import logging
 import requests
 import pandas as pd
+from services.dataset_store import deduplicate_dataset_columns, extract_row_primary_key
 from services.llm_orchestrator import llm_orchestrator
 import urllib3
 
@@ -148,8 +149,10 @@ class ExtractAgent:
                 }
             }
             
-        # 1. Python EDA Analysis using pandas
-        df = pd.DataFrame(harmonized_results)
+        # 1. Python EDA Analysis using pandas (deduplicated columns, ignore internal keys)
+        harmonized_clean, _ = deduplicate_dataset_columns(harmonized_results)
+        df = pd.DataFrame(harmonized_clean)
+        df = df[[c for c in df.columns if not str(c).startswith("_")]]
         total_rows = len(df)
         
         # Load SAP field metadata from Supabase if available
@@ -185,6 +188,62 @@ class ExtractAgent:
         deterministic_warnings = []
         deterministic_recommendations = []
 
+        # Dynamically resolve primary key columns once across active mappings & SAP schema
+        primary_key_cols = []
+        for m in (mappings or []):
+            sap_val = str(m.get("sap", "")).upper().split(".")[-1]
+            if sap_val in ["KUNNR", "LIFNR", "MATNR", "PARTNER", "BPEXT"] or m.get("key") or m.get("is_key"):
+                src_col = m.get("src")
+                if src_col and src_col not in primary_key_cols:
+                    primary_key_cols.append(src_col)
+
+        def get_row_identifier(row_dict):
+            found_pairs = []
+            for pk_col in primary_key_cols:
+                pk_str = str(pk_col)
+                pk_short = pk_str.split(".")[-1]
+                matched = False
+                for k in [pk_str, pk_short]:
+                    if k in row_dict:
+                        val_str = str(row_dict[k]).strip()
+                        if val_str and val_str.lower() not in ['nan', 'none', 'null', '<null / empty>', '']:
+                            found_pairs.append((str(k), val_str))
+                            matched = True
+                            break
+                if not matched:
+                    for k, v in row_dict.items():
+                        ks = str(k)
+                        if ks.startswith("_"):
+                            continue
+                        if ks.lower() == pk_str.lower() or ks.lower() == pk_short.lower() or ks.lower().endswith("." + pk_short.lower()):
+                            val_str = str(v).strip()
+                            if val_str and val_str.lower() not in ['nan', 'none', 'null', '<null / empty>', '']:
+                                found_pairs.append((ks, val_str))
+                                break
+
+            if found_pairs:
+                if len(found_pairs) == 1:
+                    return found_pairs[0][0], found_pairs[0][1]
+                comp_fields = " + ".join([p[0] for p in found_pairs])
+                comp_vals = " · ".join([p[1] for p in found_pairs])
+                return comp_fields, comp_vals
+
+            # Try shared business key extractor (handles KUNNR/LIFNR/MATNR/CUSTOMER_NUMBER aliases)
+            pk_f, pk_v = extract_row_primary_key(row_dict, target_object)
+            if pk_f and pk_v:
+                return pk_f, pk_v
+
+            # Fallback to first populated descriptive non-internal column in the row
+            for k, v in row_dict.items():
+                ks = str(k)
+                if ks.startswith("_"):
+                    continue
+                val_str = str(v).strip()
+                if val_str and val_str.lower() not in ['nan', 'none', 'null', '<null / empty>', '']:
+                    return ks, (val_str[:30] + "…" if len(val_str) > 30 else val_str)
+
+            return "Unkeyed", "(Blank Record)"
+
         for col in df.columns:
             series = df[col]
             clean_series = series.replace(r'^\s*$', pd.NA, regex=True)
@@ -195,32 +254,39 @@ class ExtractAgent:
             completeness_pct = round(100.0 - null_pct, 1)
             unique_count = int(clean_series.nunique())
             
-            non_na_str = series.dropna().astype(str)
-            lengths = non_na_str.map(len)
+            # Inspect ONLY populated (non-empty) string values for lengths, whitespace, and mixed types
+            non_empty_str = clean_series.dropna().astype(str)
+            non_empty_trimmed = non_empty_str.str.strip()
+            lengths = non_empty_str.map(len)
             max_len = int(lengths.max()) if not lengths.empty else 0
             min_len = int(lengths.min()) if not lengths.empty else 0
             
-            # Format Anomalies Detection
-            ws_count = int(non_na_str.apply(lambda x: x != x.strip()).sum()) if not non_na_str.empty else 0
-            len_over_40_count = int(non_na_str.apply(lambda x: len(x) > 40).sum()) if not non_na_str.empty else 0
+            # Format Anomalies Detection (whitespace & >40 chars on non-empty values)
+            ws_count = int((non_empty_str != non_empty_trimmed).sum()) if not non_empty_str.empty else 0
+            len_over_40_count = int((lengths > 40).sum()) if not lengths.empty else 0
             
-            # Check mixed alphanumeric vs numeric types
-            is_num = non_na_str.apply(lambda x: x.replace('.', '', 1).isdigit() or (x.startswith('-') and x[1:].replace('.', '', 1).isdigit()))
-            num_rows = int(is_num.sum())
-            non_num_rows = len(non_na_str) - num_rows
+            # Check mixed numeric vs text types ONLY on populated non-empty values
+            is_num = non_empty_trimmed.apply(
+                lambda x: x.replace('.', '', 1).isdigit() or (x.startswith('-') and len(x) > 1 and x[1:].replace('.', '', 1).isdigit())
+            ) if not non_empty_trimmed.empty else pd.Series(dtype=bool)
+            num_rows = int(is_num.sum()) if not non_empty_trimmed.empty else 0
+            non_num_rows = len(non_empty_trimmed) - num_rows
             is_mixed_type = bool(num_rows > 0 and non_num_rows > 0)
             mixed_type_count = min(num_rows, non_num_rows) if is_mixed_type else 0
+            minority_is_numeric = bool(is_mixed_type and num_rows < non_num_rows)
             
             # Combined format anomaly count
             def is_anomaly(val):
-                if pd.isna(val) or val == "":
+                if pd.isna(val):
                     return False
                 s = str(val)
+                if not s.strip():
+                    return False
                 return bool(s != s.strip() or len(s) > 40)
             
             format_anomaly_count = int(series.apply(is_anomaly).sum())
-            if is_mixed_type and format_anomaly_count == 0:
-                format_anomaly_count = mixed_type_count
+            if is_mixed_type:
+                format_anomaly_count += mixed_type_count
             
             total_anomalies_count += format_anomaly_count
 
@@ -273,68 +339,33 @@ class ExtractAgent:
             failing_records_total = 0
             MAX_FAILING_SAMPLE = 100
 
-            # Dynamically resolve primary key columns from active mappings and database schema
-            primary_key_cols = []
-            for m in mappings:
-                sap_val = str(m.get("sap", "")).upper().split(".")[-1]
-                if sap_val in ["KUNNR", "LIFNR", "MATNR", "PARTNER"] or m.get("key") or m.get("is_key"):
-                    src_col = m.get("src")
-                    if src_col and src_col not in primary_key_cols:
-                        primary_key_cols.append(src_col)
-
-            def get_row_identifier(row_dict, row_idx):
-                found_pairs = []
-                for pk_col in primary_key_cols:
-                    pk_str = str(pk_col)
-                    pk_short = pk_str.split(".")[-1]
-                    matched = False
-                    for k in [pk_str, pk_short]:
-                        if k in row_dict:
-                            val_str = str(row_dict[k]).strip()
-                            if val_str and val_str.lower() not in ['nan', 'none', 'null', '<null / empty>']:
-                                found_pairs.append((str(k), val_str))
-                                matched = True
-                                break
-                    if not matched:
-                        for k, v in row_dict.items():
-                            if str(k).lower() == pk_str.lower() or str(k).lower() == pk_short.lower() or str(k).lower().endswith("." + pk_short.lower()):
-                                val_str = str(v).strip()
-                                if val_str and val_str.lower() not in ['nan', 'none', 'null', '<null / empty>']:
-                                    found_pairs.append((str(k), val_str))
-                                    break
-
-                if found_pairs:
-                    if len(found_pairs) == 1:
-                        return found_pairs[0][0], found_pairs[0][1]
-                    comp_fields = " + ".join([p[0] for p in found_pairs])
-                    comp_vals = " · ".join([p[1] for p in found_pairs])
-                    return comp_fields, comp_vals
-
-                # Fallback to first non-empty column in row
-                for k, v in row_dict.items():
-                    val_str = str(v).strip()
-                    if val_str and val_str.lower() not in ['nan', 'none', 'null', '<null / empty>'] and len(val_str) <= 25:
-                        return str(k), val_str
-                return "Row", f"#{row_idx + 1}"
+            def _is_num_val(s: str) -> bool:
+                return s.replace('.', '', 1).isdigit() or (s.startswith('-') and len(s) > 1 and s[1:].replace('.', '', 1).isdigit())
 
             for idx, raw_val in enumerate(series):
                 val_str = "" if pd.isna(raw_val) else str(raw_val)
                 val_clean = val_str.strip()
 
                 issue_payload = None
-                if val_clean == "" and is_mandatory:
-                    issue_payload = ("<NULL / EMPTY>", f"Missing Mandatory Field [{col}] (Required in S/4HANA)", "MISSING_MANDATORY", "CRITICAL", "Provide default value or enrich source record")
+                if val_clean == "":
+                    if is_mandatory:
+                        issue_payload = ("", f"Missing Mandatory Field [{col}] (Required in S/4HANA)", "MISSING_MANDATORY", "CRITICAL", "Provide default value or enrich source record")
+                    elif null_pct > 50:
+                        issue_payload = ("", f"High Null Rate on [{col}] ({null_pct}% missing values in extract)", "NULL_RATE", "CRITICAL", "Verify mapping or populate missing source values")
                 elif val_str != val_clean:
                     issue_payload = (f"'{val_str}'", f"Untrimmed whitespace on [{col}] (Contains leading/trailing space)", "WHITESPACE", "WARNING", "Auto-corrected via TRIM transform in Harmonize step")
                 elif len(val_str) > 40:
                     issue_payload = (val_str[:120], f"Length exceeded on [{col}] ({len(val_str)} chars > 40 max allowed)", "LENGTH_OVERFLOW", "WARNING", "Review field mapping or apply substring truncation")
+                elif is_mixed_type and (_is_num_val(val_clean) == minority_is_numeric):
+                    detected_kind = "numeric value in text column" if minority_is_numeric else "non-numeric text in numeric column"
+                    issue_payload = (val_str[:120], f"Mixed Data Type on [{col}] ({detected_kind})", "MIXED_TYPE", "WARNING", "Standardize format or verify type conversion")
 
                 if issue_payload is not None:
                     failing_records_total += 1
                     if len(failing_records) < MAX_FAILING_SAMPLE:
-                        row_dict = harmonized_results[idx] if idx < len(harmonized_results) and isinstance(harmonized_results[idx], dict) else df.iloc[idx].to_dict()
-                        key_field_name, key_field_val = get_row_identifier(row_dict, idx)
-                        row_rec_id = f"{key_field_name}: {key_field_val}" if key_field_name != "Row" else key_field_val
+                        row_dict = harmonized_clean[idx] if idx < len(harmonized_clean) and isinstance(harmonized_clean[idx], dict) else df.iloc[idx].to_dict()
+                        key_field_name, key_field_val = get_row_identifier(row_dict)
+                        row_rec_id = f"{key_field_name}: {key_field_val}" if key_field_name != "Unkeyed" else key_field_val
                         rec_val, rec_issue, rec_type, rec_sev, rec_rem = issue_payload
                         failing_records.append({
                             "row_index": idx + 1,

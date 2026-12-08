@@ -175,12 +175,16 @@ export function Step3Extract() {
     return groupRowsBySAPStructure(state.extracted, state.obj, state.mapping);
   }, [activeSourceObj, activeRows, state.extractedTables, state.extracted, state.obj, state.mapping]);
 
-  // Active EDA stats for currently selected tab
+  // Active EDA stats for currently selected tab (deduplicated against bare vs qualified column aliases)
   const edaStats = useMemo(() => {
-    if (activeSourceObj && activeSourceObj.edaStats && activeSourceObj.edaStats.length > 0) {
-      return activeSourceObj.edaStats;
-    }
-    return state.edaStats || [];
+    const raw = (activeSourceObj && activeSourceObj.edaStats && activeSourceObj.edaStats.length > 0)
+      ? activeSourceObj.edaStats
+      : (state.edaStats || []);
+    if (!raw.length) return raw;
+    const validFieldSet = new Set(
+      dedupeTableColumns(raw.map((r: any) => String(r?.field || '')).filter(Boolean))
+    );
+    return raw.filter((r: any) => validFieldSet.has(String(r?.field || '')));
   }, [activeSourceObj, state.edaStats]);
 
   // Active Report Metrics for currently selected tab
@@ -799,16 +803,21 @@ export function Step3Extract() {
     return false;
   }, [state.obj, state.mapping, state.joinConfig]);
 
-  // Helper to extract crisp, meaningful record key field name & ID value from row dynamically
-  const getRowIdentifier = useCallback((row: any, idx: number, fallbackId?: string) => {
-    if (fallbackId && fallbackId.trim() && !['nan', 'none', 'null', '<null / empty>', 'undefined'].includes(fallbackId.trim().toLowerCase())) {
+  // Helper to extract crisp, meaningful record key field name & ID value from row dynamically (never row ID)
+  const getRowIdentifier = useCallback((row: any, _idx: number, fallbackId?: string) => {
+    if (fallbackId && fallbackId.trim() && !['nan', 'none', 'null', '<null / empty>', 'undefined'].includes(fallbackId.trim().toLowerCase()) && !/^row\s*#?\d+$/i.test(fallbackId.trim()) && !/^#\d+$/.test(fallbackId.trim())) {
       const parts = fallbackId.split(':');
       if (parts.length > 1) {
-        return { keyField: parts[0].trim(), keyValue: parts.slice(1).join(':').trim(), label: fallbackId.trim() };
+        const kPart = parts[0].trim();
+        const vPart = parts.slice(1).join(':').trim();
+        if (kPart.toLowerCase() !== 'row' && !/^#\d+$/.test(vPart)) {
+          return { keyField: kPart, keyValue: vPart, label: fallbackId.trim() };
+        }
+      } else {
+        return { keyField: 'Key', keyValue: fallbackId.trim(), label: fallbackId.trim() };
       }
-      return { keyField: 'ID', keyValue: fallbackId.trim(), label: fallbackId.trim() };
     }
-    if (!row) return { keyField: 'Row', keyValue: `#${idx + 1}`, label: `Row #${idx + 1}` };
+    if (!row) return { keyField: 'Unkeyed', keyValue: '(Blank Record)', label: 'Unkeyed: (Blank Record)' };
 
     // 1. Check mapped source key(s) from active database schema & join config
     const targetObjSchema = OBJS[state.obj];
@@ -844,6 +853,7 @@ export function Step3Extract() {
       if (usedCands.has(candShort)) continue;
 
       for (const k of Object.keys(row)) {
+        if (k.startsWith('_')) continue;
         const kLower = k.toLowerCase();
         const kShort = kLower.split('.').pop() || kLower;
         if (kLower === candLower || kShort === candShort || kLower.endsWith(`.${candShort}`)) {
@@ -865,7 +875,6 @@ export function Step3Extract() {
           label: `${foundKeyPairs[0].field}: ${foundKeyPairs[0].value}`
         };
       }
-      // Composite key representation
       const compositeFields = foundKeyPairs.map(kp => kp.field).join(' + ');
       const compositeValues = foundKeyPairs.map(kp => kp.value).join(' · ');
       const compositeLabel = foundKeyPairs.map(kp => `${kp.field}: ${kp.value}`).join(' | ');
@@ -876,15 +885,17 @@ export function Step3Extract() {
       };
     }
 
-    // 2. Fallback to first non-empty column in row
+    // 2. Fallback to first non-empty descriptive non-internal column in row
     for (const k of Object.keys(row)) {
+      if (k.startsWith('_')) continue;
       const v = String(row[k] ?? '').trim();
-      if (v && !['nan', 'none', 'null', '<null / empty>', 'undefined'].includes(v.toLowerCase()) && v.length <= 25) {
-        return { keyField: k, keyValue: v, label: `${k}: ${v}` };
+      if (v && !['nan', 'none', 'null', '<null / empty>', 'undefined'].includes(v.toLowerCase())) {
+        const disp = v.length > 30 ? `${v.slice(0, 30)}…` : v;
+        return { keyField: k, keyValue: disp, label: `${k}: ${disp}` };
       }
     }
 
-    return { keyField: 'Row', keyValue: `#${idx + 1}`, label: `Row #${idx + 1}` };
+    return { keyField: 'Unkeyed', keyValue: '(Blank Record)', label: 'Unkeyed: (Blank Record)' };
   }, [state.obj, state.mapping, state.joinConfig]);
 
   // Derive detailed failing records per field with robust data source resolution
@@ -902,12 +913,17 @@ export function Step3Extract() {
     if (fieldRow.failing_records && Array.isArray(fieldRow.failing_records) && fieldRow.failing_records.length > 0) {
       return fieldRow.failing_records.map((r: any, i: number) => {
         const rowIdx = (typeof r.row_index === 'number' ? r.row_index : i + 1) - 1;
-        const correspondingRow = dataset[rowIdx] || dataset[i];
-        const idObj = getRowIdentifier(correspondingRow, rowIdx, r.record_id);
+        const correspondingRow = dataset[rowIdx];
+        const rawKf = String(r.key_field || '').trim();
+        const rawKv = String(r.key_value || '').trim();
+        const isRowFallback = !rawKf || rawKf.toLowerCase() === 'row' || /^#\d+$/.test(rawKv);
+        const idObj = getRowIdentifier(correspondingRow, rowIdx, isRowFallback ? undefined : r.record_id);
+        const cleanVal = String(r.value ?? '') === '<NULL / EMPTY>' ? '' : String(r.value ?? '');
         return {
           ...r,
-          key_field: r.key_field || idObj.keyField,
-          key_value: r.key_value || idObj.keyValue,
+          value: cleanVal,
+          key_field: isRowFallback ? idObj.keyField : rawKf,
+          key_value: isRowFallback ? idObj.keyValue : rawKv,
           record_id: idObj.label,
           target_field: r.target_field || r.field || col
         };
@@ -958,12 +974,11 @@ export function Step3Extract() {
       if (valClean === '') {
         if (isMandatory) {
           records.push({
-            row_index: idx + 1,
             key_field: idObj.keyField,
             key_value: idObj.keyValue,
             record_id: idObj.label,
             target_field: col,
-            value: '<NULL / EMPTY>',
+            value: '',
             issue: `Missing Mandatory Field [${col}] (Required in S/4HANA target schema)`,
             issue_type: 'MISSING_MANDATORY',
             severity: 'CRITICAL',
@@ -971,12 +986,11 @@ export function Step3Extract() {
           });
         } else if (fieldRow.null_count > 0 && fieldRow.status === 'CRITICAL') {
           records.push({
-            row_index: idx + 1,
             key_field: idObj.keyField,
             key_value: idObj.keyValue,
             record_id: idObj.label,
             target_field: col,
-            value: '<NULL / EMPTY>',
+            value: '',
             issue: `High Null Rate on [${col}] (>50% missing values in extract)`,
             issue_type: 'NULL_RATE',
             severity: 'CRITICAL',
@@ -987,7 +1001,6 @@ export function Step3Extract() {
         // Untrimmed whitespace
         if (valStr !== valClean) {
           records.push({
-            row_index: idx + 1,
             key_field: idObj.keyField,
             key_value: idObj.keyValue,
             record_id: idObj.label,
@@ -1003,7 +1016,6 @@ export function Step3Extract() {
         // Length > 40 overflow
         if (valStr.length > 40) {
           records.push({
-            row_index: idx + 1,
             key_field: idObj.keyField,
             key_value: idObj.keyValue,
             record_id: idObj.label,
@@ -1034,21 +1046,21 @@ export function Step3Extract() {
         fails.forEach((f: any) => {
           const rowIdx = (typeof f.row_index === 'number' ? f.row_index : 1) - 1;
           const correspondingRow = dataset[rowIdx];
-          const idObj = getRowIdentifier(correspondingRow, rowIdx, f.record_id || f.key_value);
+          const rawKf = String(f.key_field || '').trim();
+          const rawKv = String(f.key_value || '').trim();
+          const needFallback = !rawKf || rawKf.toLowerCase() === 'row' || !rawKv || /^#\d+$/.test(rawKv);
+          const idObj = getRowIdentifier(correspondingRow, rowIdx, needFallback ? undefined : (f.record_id || f.key_value));
 
-          const keyField = f.key_field || idObj.keyField || 'KEY';
-          let keyValue = f.key_value;
-          if (!keyValue || keyValue.startsWith('#') || keyValue === String(f.row_index)) {
-            keyValue = idObj.keyValue || f.key_value || `#${f.row_index}`;
-          }
+          const keyField = needFallback ? idObj.keyField : rawKf;
+          const keyValue = needFallback ? idObj.keyValue : rawKv;
+          const offVal = (!f.value || f.value === '<NULL / EMPTY>') ? '(empty)' : f.value;
 
           allFailures.push({
-            row_index: f.row_index,
             key_field: keyField,
             key_value: keyValue,
             target_field: f.target_field || fieldRow.field,
             is_mandatory: fieldRow.is_mandatory ? 'YES' : 'NO',
-            offending_value: f.value,
+            offending_value: offVal,
             issue_type: f.issue_type,
             issue_description: f.issue,
             severity: f.severity,
@@ -1072,11 +1084,10 @@ export function Step3Extract() {
         return `"${str.replace(/"/g, '""')}"`;
       };
 
-      const headers = ['Row Number', 'Key Field Name', 'Record Key Value', 'Defective Field Name', 'Mandatory', 'Offending Data Value', 'Issue Type', 'Issue Description', 'Severity', 'Recommended Remediation'];
+      const headers = ['Key Field Name', 'Record Key Value', 'Defective Field Name', 'Mandatory', 'Offending Data Value', 'Issue Type', 'Issue Description', 'Severity', 'Recommended Remediation'];
       const csvRows = [
         headers.join(','),
         ...allFailures.map(f => [
-          f.row_index,
           formatCSV(f.key_field),
           formatCSV(f.key_value, true),
           formatCSV(f.target_field),
@@ -1121,7 +1132,7 @@ export function Step3Extract() {
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(9);
-      const rowCount = state.extracted.length || state.rawData.length || 0;
+      const rowCount = Math.max(activeTotalRows, reportMetrics.totalRecords || 0, state.extracted.length, state.rawData.length, 0);
       doc.text(`Generated: ${new Date().toLocaleDateString()} | Target Object: ${state.obj} | ${rowCount} Records`, 14, 22);
 
       let yPos = 36;
@@ -1626,9 +1637,17 @@ export function Step3Extract() {
                                     : st === 'WARNING' ? { bg: '#f59e0b15', txt: '#f59e0b', brd: '#f59e0b30' }
                                       : { bg: '#ef444415', txt: '#ef4444', brd: '#ef444430' };
 
-                                  const total = state.extracted.length || state.rawData.length || 1;
-                                  const popPct = Math.round(((row.populated_count || 0) / total) * 100);
-                                  const nullPct = Math.round(((row.null_count || 0) / total) * 100);
+                                  const rowTotal = Math.max(
+                                    (row.populated_count || 0) + (row.null_count || 0),
+                                    activeTotalRows,
+                                    1
+                                  );
+                                  const popPct = typeof row.completeness_pct === 'number'
+                                    ? Math.min(100, Math.max(0, Math.round(row.completeness_pct)))
+                                    : Math.min(100, Math.round(((row.populated_count || 0) / rowTotal) * 100));
+                                  const nullPct = typeof row.null_percentage === 'number'
+                                    ? Math.min(100, Math.max(0, Math.round(row.null_percentage)))
+                                    : Math.max(0, 100 - popPct);
 
                                   return (
                                     <tr key={i} className="hover:bg-[var(--bg-tertiary)]/50 transition-colors">
@@ -1699,7 +1718,7 @@ export function Step3Extract() {
                                           <span style={{ fontSize: 9, padding: '2px 7px', borderRadius: 20, fontWeight: 700, background: bc.bg, color: bc.txt, border: `1px solid ${bc.brd}` }}>
                                             {st}
                                           </span>
-                                          {(row.format_anomaly_count > 0 || (row.is_mandatory && row.null_count > 0) || row.status === 'CRITICAL') && (
+                                          {(row.failing_records?.length > 0 || row.format_anomaly_count > 0 || (row.is_mandatory && row.null_count > 0) || row.status === 'CRITICAL') && (
                                             <button
                                               type="button"
                                               onClick={() => setInspectingField(row)}
@@ -1721,7 +1740,13 @@ export function Step3Extract() {
 
                       {/* Chart 1: ECharts Stacked Bar Column — Field Quality Breakdown */}
                       {activeTab === 'barcol' && (() => {
-                        const total = state.extracted.length || state.rawData.length || 1;
+                        const firstRow = displayEdaStats[0];
+                        const total = Math.max(
+                          firstRow ? (firstRow.populated_count || 0) + (firstRow.null_count || 0) : 0,
+                          activeTotalRows,
+                          reportMetrics.totalRecords || 0,
+                          1
+                        );
                         const barFields = [...displayEdaStats].slice(0, 20);
                         const fieldLabels = barFields.map((f: any) => f.field.length > 18 ? f.field.slice(0, 16) + '…' : f.field);
 
@@ -1901,7 +1926,13 @@ export function Step3Extract() {
 
                       {/* Chart 2: ECharts Quality Radar — Multi-dimensional field quality spider */}
                       {activeTab === 'radar' && (() => {
-                        const total = state.extracted.length || state.rawData.length || 1;
+                        const firstRow = edaStats[0];
+                        const total = Math.max(
+                          firstRow ? (firstRow.populated_count || 0) + (firstRow.null_count || 0) : 0,
+                          activeTotalRows,
+                          reportMetrics.totalRecords || 0,
+                          1
+                        );
                         const radarFields = [...edaStats]
                           .map((f: any) => ({
                             field: f.field,
@@ -2365,7 +2396,7 @@ export function Step3Extract() {
                       )}
                     </div>
                     <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                      Found <strong>{fieldFailures.length}</strong> failing or anomalous records out of {state.extracted.length || state.rawData.length || 0} total rows
+                      Showing <strong>{fieldFailures.length}</strong> defective record(s){inspectingField.failing_records_total && inspectingField.failing_records_total > fieldFailures.length ? ` of ${inspectingField.failing_records_total} affected` : ''} across <strong>{Math.max((inspectingField.populated_count || 0) + (inspectingField.null_count || 0), activeTotalRows, reportMetrics.totalRecords || 0)}</strong> total records
                     </p>
                   </div>
                 </div>
@@ -2424,26 +2455,26 @@ export function Step3Extract() {
                       return `"${str.replace(/"/g, '""')}"`;
                     };
 
-                    const headers = ['Row Number', 'Key Field Name', 'Record Key Value', 'Defective Field Name', 'Offending Data Value', 'Issue Type', 'Issue Description', 'Severity', 'Recommended Remediation'];
+                    const headers = ['Key Field Name', 'Record Key Value', 'Defective Field Name', 'Offending Data Value', 'Issue Type', 'Issue Description', 'Severity', 'Recommended Remediation'];
                     const csvData = [
                       headers.join(','),
                       ...filteredFailures.map((f: any) => {
                         const rowIdx = (typeof f.row_index === 'number' ? f.row_index : 1) - 1;
                         const correspondingRow = dataset[rowIdx];
-                        const idObj = getRowIdentifier(correspondingRow, rowIdx, f.record_id || f.key_value);
+                        const rawKf = String(f.key_field || '').trim();
+                        const rawKv = String(f.key_value || '').trim();
+                        const needFallback = !rawKf || rawKf.toLowerCase() === 'row' || !rawKv || /^#\d+$/.test(rawKv);
+                        const idObj = getRowIdentifier(correspondingRow, rowIdx, needFallback ? undefined : (f.record_id || f.key_value));
 
-                        const keyField = f.key_field || idObj.keyField || 'KEY';
-                        let keyValue = f.key_value;
-                        if (!keyValue || keyValue.startsWith('#') || keyValue === String(f.row_index)) {
-                          keyValue = idObj.keyValue || f.key_value || `#${f.row_index}`;
-                        }
+                        const keyField = needFallback ? idObj.keyField : rawKf;
+                        const keyValue = needFallback ? idObj.keyValue : rawKv;
+                        const offVal = (!f.value || f.value === '<NULL / EMPTY>') ? '(empty)' : f.value;
 
                         return [
-                          f.row_index,
                           formatCSV(keyField),
                           formatCSV(keyValue, true),
                           formatCSV(f.target_field || inspectingField.field),
-                          formatCSV(f.value),
+                          formatCSV(offVal),
                           formatCSV(f.issue_type || 'ANOMALY'),
                           formatCSV(f.issue),
                           f.severity,
@@ -2470,8 +2501,7 @@ export function Step3Extract() {
                     <table className="w-full text-left text-[11.5px]">
                       <thead className="bg-[var(--bg-tertiary)] text-[var(--text-tertiary)] font-mono uppercase text-[9.5px] border-b border-[var(--border)]">
                         <tr>
-                          <th className="py-2.5 px-3 w-14">Row #</th>
-                          <th className="py-2.5 px-3 min-w-[150px]">
+                          <th className="py-2.5 px-3 min-w-[160px]">
                             <div className="flex items-center gap-1 text-[9.5px]">
                               <Key className="w-3 h-3 text-amber-500" />
                               <span>Record Key (Field & ID)</span>
@@ -2486,22 +2516,23 @@ export function Step3Extract() {
                       <tbody className="divide-y divide-[var(--border)] font-mono">
                         {filteredFailures.map((item: any, idx: number) => {
                           const isCrit = item.severity === 'CRITICAL';
-                          const keyFieldName = item.key_field || 'KEY';
-                          const keyValue = item.key_value || item.record_id || `#${item.row_index}`;
+                          const rawKf = String(item.key_field || '').trim();
+                          const rawKv = String(item.key_value || '').trim();
+                          const isUnkeyed = !rawKf || rawKf.toLowerCase() === 'row' || !rawKv || /^#\d+$/.test(rawKv);
+                          const keyFieldName = isUnkeyed ? 'Unkeyed' : rawKf;
+                          const keyValue = isUnkeyed ? '(Blank Record)' : rawKv;
                           const targetFieldName = item.target_field || item.field || inspectingField.field;
+                          const isEmptyVal = !item.value || item.value === '<NULL / EMPTY>' || String(item.value).trim() === '';
 
                           return (
                             <tr key={idx} className="hover:bg-[var(--bg-tertiary)]/50 transition-colors">
-                              <td className="py-2.5 px-3 text-[var(--text-tertiary)] font-bold">
-                                #{item.row_index}
-                              </td>
                               <td className="py-2.5 px-3">
                                 <div className="flex flex-col gap-0.5">
                                   <span className="text-[9px] font-mono uppercase text-[var(--text-tertiary)] font-bold tracking-wider flex items-center gap-1">
                                     <Key className="w-2.5 h-2.5 text-amber-500" />
                                     {keyFieldName}
                                   </span>
-                                  <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-500/10 px-2 py-0.5 rounded border border-indigo-500/20 text-[11px] inline-block w-fit">
+                                  <span className={`font-mono font-bold px-2 py-0.5 rounded border text-[11px] inline-block w-fit ${isUnkeyed ? 'text-slate-500 dark:text-slate-400 bg-slate-500/10 border-slate-500/20 italic' : 'text-indigo-600 dark:text-indigo-400 bg-indigo-500/10 border-indigo-500/20'}`}>
                                     {keyValue}
                                   </span>
                                 </div>
@@ -2513,8 +2544,8 @@ export function Step3Extract() {
                                       {targetFieldName}
                                     </span>
                                   </div>
-                                  <span className={`px-2 py-1 rounded-md font-mono text-[11px] w-fit ${isCrit ? 'bg-red-500/10 text-red-500 border border-red-500/20 italic' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 font-bold'}`}>
-                                    {item.value}
+                                  <span className={`px-2 py-1 rounded-md font-mono text-[11px] w-fit ${isCrit || isEmptyVal ? 'bg-red-500/10 text-red-500 border border-red-500/20 italic' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 font-bold'}`}>
+                                    {isEmptyVal ? '(empty)' : item.value}
                                   </span>
                                 </div>
                               </td>
