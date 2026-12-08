@@ -8,7 +8,8 @@ import { downloadServerCsv } from '@/utils/serverRows';
 import { ServerDataTableCard } from '@/components/shared/ServerDataTableCard';
 import {
   PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button, Badge,
-  StatBox, StatsGrid, DataTable, PageHeader, EmptyState
+  StatBox, StatsGrid, DataTable, PageHeader, EmptyState,
+  RuleImpactBarChart, type RuleImpactGroup
 } from '@/components/shared';
 import {
   ArrowLeft, ArrowRight, Zap, Download,
@@ -1841,189 +1842,48 @@ export function Step3Extract() {
                         </div>
                       )}
 
-                      {/* Chart 1: ECharts Stacked Bar Column — Field Quality Breakdown */}
+                      {/* Chart 1: Shared Interactive Rule/Field Quality Bar Chart */}
                       {activeTab === 'barcol' && (() => {
-                        const firstRow = displayEdaStats[0];
-                        const total = Math.max(
-                          firstRow ? (firstRow.populated_count || 0) + (firstRow.null_count || 0) : 0,
-                          activeTotalRows,
-                          reportMetrics.totalRecords || 0,
-                          1
-                        );
-                        const barFields = [...displayEdaStats].slice(0, 20);
-                        const fieldLabels = barFields.map((f: any) => f.field.length > 18 ? f.field.slice(0, 16) + '…' : f.field);
-
-                        const barOption: any = {
-                          color: ['#10b981', '#ef4444', '#f59e0b'],
-                          tooltip: {
-                            trigger: 'axis',
-                            axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(99,102,241,0.06)' } },
-                            backgroundColor: 'rgba(15,23,42,0.95)',
-                            borderColor: 'rgba(99,102,241,0.3)',
-                            borderWidth: 1,
-                            textStyle: { color: '#e2e8f0', fontSize: 12 },
-                            formatter: (params: any) => {
-                              const idx = params[0]?.dataIndex;
-                              const f = barFields[idx];
-                              if (!f) return '';
-                              const pop = f.populated_count || 0;
-                              const nul = f.null_count || 0;
-                              const ano = f.format_anomaly_count || 0;
-                              const popPct = Math.round((pop / total) * 100);
-                              const nulPct = Math.round((nul / total) * 100);
-                              const anoPct = Math.round((ano / total) * 100);
-                              return `<div style="font-weight:700;margin-bottom:6px;color:#a5b4fc;font-size:13px">${f.field}</div>
-                            <div style="display:flex;align-items:center;gap:6px;margin:3px 0"><span style="width:8px;height:8px;border-radius:50%;background:#10b981;display:inline-block"></span> Populated: <b>${pop.toLocaleString()}</b> (${popPct}%)</div>
-                            <div style="display:flex;align-items:center;gap:6px;margin:3px 0"><span style="width:8px;height:8px;border-radius:50%;background:#ef4444;display:inline-block"></span> Missing: <b>${nul.toLocaleString()}</b> (${nulPct}%)</div>
-                            <div style="display:flex;align-items:center;gap:6px;margin:3px 0"><span style="width:8px;height:8px;border-radius:50%;background:#f59e0b;display:inline-block"></span> Anomalies: <b>${ano.toLocaleString()}</b> (${anoPct}%)</div>
-                            <div style="margin-top:6px;padding-top:5px;border-top:1px solid rgba(148,163,184,0.2);font-size:11px;color:#94a3b8">Status: <b style="color:${f.status === 'HEALTHY' ? '#10b981' : f.status === 'WARNING' ? '#f59e0b' : '#ef4444'}">${f.status || 'HEALTHY'}</b></div>`;
-                            }
-                          },
-                          legend: {
-                            data: ['Populated', 'Missing (Null)', 'Format Anomalies'],
-                            bottom: 0,
-                            textStyle: { color: '#94a3b8', fontSize: 11 },
-                            itemWidth: 14,
-                            itemHeight: 10,
-                            selectedMode: true
-                          },
-                          grid: {
-                            left: '3%',
-                            right: '4%',
-                            top: 40,
-                            bottom: 50,
-                            containLabel: true
-                          },
-                          xAxis: {
-                            type: 'category',
-                            data: fieldLabels,
-                            axisLabel: {
-                              color: '#94a3b8',
-                              fontSize: 10,
-                              fontFamily: 'monospace',
-                              rotate: barFields.length > 10 ? 35 : 0,
-                              interval: 0
-                            },
-                            axisLine: { lineStyle: { color: 'rgba(148,163,184,0.15)' } },
-                            axisTick: { show: false }
-                          },
-                          yAxis: {
-                            type: 'value',
-                            name: 'Record Count',
-                            nameTextStyle: { color: '#64748b', fontSize: 10, fontFamily: 'monospace' },
-                            axisLabel: {
-                              color: '#94a3b8',
-                              fontSize: 10,
-                              formatter: (v: number) => v >= 1000 ? (v / 1000).toFixed(1) + 'k' : v
-                            },
-                            axisLine: { show: false },
-                            splitLine: { lineStyle: { color: 'rgba(148,163,184,0.08)', type: 'dashed' } }
-                          },
-                          series: [
-                            {
-                              name: 'Populated',
-                              type: 'bar',
-                              stack: 'quality',
-                              barMaxWidth: 32,
-                              itemStyle: {
-                                borderRadius: [0, 0, 0, 0],
-                                color: {
-                                  type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
-                                  colorStops: [
-                                    { offset: 0, color: '#34d399' },
-                                    { offset: 1, color: '#10b981' }
-                                  ]
-                                }
-                              },
-                              emphasis: {
-                                itemStyle: { shadowBlur: 8, shadowColor: 'rgba(16,185,129,0.4)' }
-                              },
-                              data: barFields.map((f: any) => f.populated_count || 0)
-                            },
-                            {
-                              name: 'Missing (Null)',
-                              type: 'bar',
-                              stack: 'quality',
-                              barMaxWidth: 32,
-                              itemStyle: {
-                                borderRadius: [0, 0, 0, 0],
-                                color: {
-                                  type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
-                                  colorStops: [
-                                    { offset: 0, color: '#f87171' },
-                                    { offset: 1, color: '#ef4444' }
-                                  ]
-                                }
-                              },
-                              emphasis: {
-                                itemStyle: { shadowBlur: 8, shadowColor: 'rgba(239,68,68,0.4)' }
-                              },
-                              data: barFields.map((f: any) => f.null_count || 0)
-                            },
-                            {
-                              name: 'Format Anomalies',
-                              type: 'bar',
-                              stack: 'quality',
-                              barMaxWidth: 32,
-                              itemStyle: {
-                                borderRadius: [4, 4, 0, 0],
-                                color: {
-                                  type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
-                                  colorStops: [
-                                    { offset: 0, color: '#fbbf24' },
-                                    { offset: 1, color: '#f59e0b' }
-                                  ]
-                                }
-                              },
-                              emphasis: {
-                                itemStyle: { shadowBlur: 8, shadowColor: 'rgba(245,158,11,0.4)' }
-                              },
-                              data: barFields.map((f: any) => f.format_anomaly_count || 0)
-                            }
-                          ],
-                          dataZoom: [
-                            {
-                              type: 'slider',
-                              show: barFields.length > 12,
-                              xAxisIndex: 0,
-                              bottom: 30,
-                              height: 16,
-                              startValue: 0,
-                              endValue: Math.min(14, barFields.length - 1),
-                              borderColor: 'rgba(148,163,184,0.15)',
-                              backgroundColor: 'rgba(15,23,42,0.3)',
-                              fillerColor: 'rgba(99,102,241,0.15)',
-                              handleStyle: { color: '#6366f1', borderColor: '#818cf8' },
-                              textStyle: { color: '#94a3b8', fontSize: 9 },
-                              dataBackground: {
-                                lineStyle: { color: 'rgba(99,102,241,0.3)' },
-                                areaStyle: { color: 'rgba(99,102,241,0.08)' }
-                              }
-                            },
-                            { type: 'inside', xAxisIndex: 0 }
-                          ],
-                          toolbox: {
-                            show: true,
-                            right: 12,
-                            top: 4,
-                            feature: {
-                              magicType: { type: ['stack', 'tiled'], title: { stack: 'Stacked', tiled: 'Side by Side' }, iconStyle: { borderColor: '#94a3b8' } },
-                              saveAsImage: { title: 'Save', pixelRatio: 2, iconStyle: { borderColor: '#94a3b8' } },
-                              restore: { title: 'Reset', iconStyle: { borderColor: '#94a3b8' } }
-                            },
-                            iconStyle: { borderColor: '#64748b' }
-                          }
-                        };
+                        const fieldQualityGroups: RuleImpactGroup[] = displayEdaStats.map((f: any) => {
+                          const criticalMissingCount =
+                            f.is_mandatory || (f.null_percentage || 0) > 50 ? (f.null_count || 0) : 0;
+                          const affectedRows = Number(
+                            f.failing_records_total ?? ((f.format_anomaly_count || 0) + criticalMissingCount)
+                          );
+                          const issueSignals =
+                            (f.ws_count || 0) +
+                            (f.length_anomaly_count || 0) +
+                            (f.mixed_type_count || 0) +
+                            criticalMissingCount;
+                          return {
+                            ruleName: String(f.field || ''),
+                            category: f.status || 'HEALTHY',
+                            totalChanges: Math.max(affectedRows, issueSignals),
+                            affectedRows,
+                            fields: [String(f.field || '')],
+                            changes: [],
+                          };
+                        });
 
                         return (
-                          <div className="space-y-3">
-                            <div className="text-[11px] text-[var(--text-secondary)]">
-                              Stacked bar breakdown of Populated, Missing, and Anomalies per field. Use the slider to scroll, toggle stacked/side-by-side with the toolbar, and click legend items to show/hide.
-                            </div>
-                            <div style={{ width: '100%', height: 420 }}>
-                              <ReactECharts option={barOption} style={{ height: '100%', width: '100%' }} opts={{ renderer: 'svg' }} />
-                            </div>
-                          </div>
+                          <RuleImpactBarChart
+                            title="Field Quality Issues by Field"
+                            subtitle="Click any field bar to inspect failing records in Failing Data Inspector"
+                            groups={fieldQualityGroups}
+                            accentColor="violet"
+                            emptyMessage="All extracted fields passed with 0 format anomalies or missing mandatory values!"
+                            metricPrimaryLabel="Total Issues"
+                            tooltipMetricLabel="Quality Issues"
+                            tooltipActionLabel="Click bar to inspect failing records →"
+                            unitNoun="issues"
+                            unitSingular="issue(s)"
+                            groupNounSingular="field"
+                            groupNounPlural="fields"
+                            onBarClick={(grp) => {
+                              const targetRow = edaStats.find((r: any) => String(r.field) === grp.ruleName);
+                              if (targetRow) setInspectingField(targetRow);
+                            }}
+                          />
                         );
                       })()}
 

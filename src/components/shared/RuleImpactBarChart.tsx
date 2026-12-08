@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactECharts from 'echarts-for-react';
 import {
   BarChart3,
@@ -46,6 +46,9 @@ interface RuleImpactBarChartProps {
   beforeColLabel?: string;
   afterColLabel?: string;
   strikeBefore?: boolean;
+  groupNounSingular?: string;
+  groupNounPlural?: string;
+  onBarClick?: (group: RuleImpactGroup) => void;
 }
 
 const ACCENT_PALETTES: Record<
@@ -129,11 +132,22 @@ export function RuleImpactBarChart({
   beforeColLabel = 'Before (Original)',
   afterColLabel = 'After (Updated)',
   strikeBefore = true,
+  groupNounSingular = 'rule',
+  groupNounPlural = 'rules',
+  onBarClick,
 }: RuleImpactBarChartProps) {
   const [selectedRule, setSelectedRule] = useState<RuleImpactGroup | null>(null);
   const [metricMode, setMetricMode] = useState<'changes' | 'rows'>('changes');
   const [modalSearch, setModalSearch] = useState('');
   const [modalPage, setModalPage] = useState(1);
+  const chartWrapperRef = useRef<HTMLDivElement>(null);
+  const [hoveredAxisLabel, setHoveredAxisLabel] = useState<{
+    label: string;
+    rawName: string;
+    group?: RuleImpactGroup;
+    x: number;
+    y: number;
+  } | null>(null);
   const [isDark, setIsDark] = useState(() =>
     typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
   );
@@ -182,15 +196,15 @@ export function RuleImpactBarChart({
   };
 
   const chartOption = useMemo(() => {
-    const axisLabels = sortedGroups.map((g) => {
-      const clean = formatRuleAxisLabel(g.ruleName);
-      return clean.length > 22 ? clean.slice(0, 20) + '…' : clean;
-    });
+    const fullAxisLabels = sortedGroups.map((g) => formatRuleAxisLabel(g.ruleName));
     const values = sortedGroups.map((g) =>
       metricMode === 'rows' ? g.affectedRows : g.totalChanges
     );
 
-    const useRotate = axisLabels.length > 9;
+    const hasLongLabels = fullAxisLabels.some((lbl) => lbl.length > 14);
+    const useRotate = fullAxisLabels.length > 9 || hasLongLabels;
+    const firstVisibleLen = Math.min((fullAxisLabels[0] || '').length, 24);
+    const dynamicLeftPad = useRotate ? Math.min(110, Math.max(48, Math.round(firstVisibleLen * 4))) : 12;
     const labelColor = isDark ? '#94a3b8' : '#475569';
     const valueLabelColor = isDark ? '#e2e8f0' : '#1e293b';
     const axisLineColor = isDark ? 'rgba(148, 163, 184, 0.22)' : '#e2e8f0';
@@ -251,25 +265,25 @@ export function RuleImpactBarChart({
         },
       },
       grid: {
-        left: 8,
-        right: 8,
+        left: dynamicLeftPad,
+        right: 16,
         top: 30,
-        bottom: useRotate ? 52 : 10,
+        bottom: useRotate ? 20 : 10,
         containLabel: true,
       },
       xAxis: {
         type: 'category',
-        data: axisLabels,
+        data: fullAxisLabels,
+        triggerEvent: true,
         axisLabel: {
           color: labelColor,
-          fontSize: 11.5,
+          fontSize: 11,
           fontWeight: 500,
           fontFamily: 'Inter, system-ui, -apple-system, sans-serif',
-          rotate: useRotate ? 25 : 0,
+          rotate: useRotate ? 30 : 0,
           interval: 0,
           margin: 12,
-          width: useRotate ? undefined : 120,
-          overflow: 'truncate',
+          formatter: (val: string) => (val.length > 24 ? `${val.slice(0, 22)}…` : val),
         },
         axisLine: { lineStyle: { color: axisLineColor, width: 1 } },
         axisTick: { show: false },
@@ -328,12 +342,50 @@ export function RuleImpactBarChart({
   const onChartEvents = useMemo(
     () => ({
       click: (params: any) => {
+        let group: RuleImpactGroup | undefined;
         if (typeof params?.dataIndex === 'number' && sortedGroups[params.dataIndex]) {
-          openRuleDialog(sortedGroups[params.dataIndex]);
+          group = sortedGroups[params.dataIndex];
+        } else if (params?.componentType === 'xAxis' && params?.value) {
+          group = sortedGroups.find((g) => formatRuleAxisLabel(g.ruleName) === params.value);
+        }
+        if (group) {
+          setHoveredAxisLabel(null);
+          if (onBarClick) {
+            onBarClick(group);
+          } else {
+            openRuleDialog(group);
+          }
         }
       },
+      mouseover: (params: any) => {
+        if (params?.componentType === 'xAxis' && params?.value) {
+          const val = String(params.value);
+          const group = sortedGroups.find((g) => formatRuleAxisLabel(g.ruleName) === val);
+          const nativeEvt = params?.event?.event as MouseEvent | undefined;
+          const rect = chartWrapperRef.current?.getBoundingClientRect();
+          const x = nativeEvt && rect ? nativeEvt.clientX - rect.left : (params?.event?.offsetX ?? 120);
+          const y = nativeEvt && rect ? nativeEvt.clientY - rect.top : (params?.event?.offsetY ?? 180);
+          setHoveredAxisLabel({
+            label: val,
+            rawName: group?.ruleName || val,
+            group,
+            x,
+            y,
+          });
+        } else {
+          setHoveredAxisLabel(null);
+        }
+      },
+      mouseout: (params: any) => {
+        if (params?.componentType === 'xAxis') {
+          setHoveredAxisLabel(null);
+        }
+      },
+      globalout: () => {
+        setHoveredAxisLabel(null);
+      },
     }),
-    [sortedGroups]
+    [sortedGroups, onBarClick]
   );
 
   // Dialog filtering, transition aggregation, and pagination
@@ -423,7 +475,7 @@ export function RuleImpactBarChart({
             <div className="flex items-center gap-2 flex-wrap">
               <h4 className="text-[13px] font-semibold text-[var(--text-primary)]">{title}</h4>
               <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[var(--bg-tertiary)] text-[var(--text-secondary)] border border-[var(--border)]">
-                {sortedGroups.length} {sortedGroups.length === 1 ? 'rule' : 'rules'} · {totalMetricSum.toLocaleString()} {metricMode === 'rows' ? 'rows' : unitNoun}
+                {sortedGroups.length} {sortedGroups.length === 1 ? groupNounSingular : groupNounPlural} · {totalMetricSum.toLocaleString()} {metricMode === 'rows' ? 'rows' : unitNoun}
               </span>
             </div>
             <div className="text-[11px] text-[var(--text-tertiary)] flex items-center gap-1 mt-0.5">
@@ -460,13 +512,55 @@ export function RuleImpactBarChart({
       </div>
 
       {/* Interactive ECharts Bar Chart */}
-      <div className="w-full pt-1">
+      <div
+        ref={chartWrapperRef}
+        className="w-full pt-1 relative"
+        onMouseLeave={() => setHoveredAxisLabel(null)}
+      >
         <ReactECharts
           option={chartOption}
-          style={{ height: 270, width: '100%' }}
+          style={{
+            height: sortedGroups.length > 9 || sortedGroups.some((g) => formatRuleAxisLabel(g.ruleName).length > 14) ? 320 : 270,
+            width: '100%',
+          }}
           onEvents={onChartEvents}
           opts={{ renderer: 'svg' }}
         />
+
+        {hoveredAxisLabel && (() => {
+          const containerW = chartWrapperRef.current?.clientWidth || 600;
+          const isNearLeft = hoveredAxisLabel.x < 160;
+          const isNearRight = !isNearLeft && hoveredAxisLabel.x > containerW - 160;
+          const leftPos = isNearLeft
+            ? Math.max(8, hoveredAxisLabel.x)
+            : isNearRight
+              ? Math.min(containerW - 8, hoveredAxisLabel.x)
+              : hoveredAxisLabel.x;
+          const tx = isNearLeft ? '0%' : isNearRight ? '-100%' : '-50%';
+          return (
+            <div
+              style={{
+                left: leftPos,
+                top: Math.max(8, hoveredAxisLabel.y - 12),
+                transform: `translate(${tx}, -100%)`,
+              }}
+              className="absolute z-50 pointer-events-none rounded-lg border px-3 py-2 shadow-xl text-xs whitespace-nowrap bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100"
+            >
+              <div className="font-mono font-semibold text-[11.5px]">{hoveredAxisLabel.rawName}</div>
+              {hoveredAxisLabel.group && (
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-2">
+                  <span>
+                    {metricMode === 'rows'
+                      ? `${hoveredAxisLabel.group.affectedRows.toLocaleString()} affected rows`
+                      : `${hoveredAxisLabel.group.totalChanges.toLocaleString()} ${unitNoun}`}
+                  </span>
+                  <span>•</span>
+                  <span style={{ color: palette.bar }} className="font-medium">Click to inspect</span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Interactive Drill-Down Dialog */}
