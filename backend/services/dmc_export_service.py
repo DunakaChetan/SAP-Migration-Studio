@@ -14,7 +14,7 @@ import os
 import re
 from copy import copy
 from io import BytesIO
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as xml_escape
 
 import openpyxl
@@ -790,6 +790,7 @@ def get_dmc_sheet_rows(
     page: int = 1,
     page_size: int = 15,
     key_filter: str = "",
+    key_columns: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     canonical = resolve_object_name(target_object)
     mc = mock_cycle or "mock-0"
@@ -807,7 +808,13 @@ def get_dmc_sheet_rows(
         set_cached(cache_key, sheet_map)
 
     rows = sheet_map.get(sheet_name, [])
-    paged = paginate_rows(rows, page=page, page_size=page_size, key_filter=key_filter)
+    paged = paginate_rows(
+        rows,
+        page=page,
+        page_size=page_size,
+        key_filter=key_filter,
+        key_columns=key_columns,
+    )
     return {"status": "success", "sheet_name": sheet_name, **paged}
 
 

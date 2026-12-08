@@ -39,7 +39,9 @@ function buildRowsQueryString(params: Omit<FetchRowsParams, 'endpoint' | 'signal
   if (params.pageSize) qs.set('page_size', String(params.pageSize));
   if (params.keyFilter) qs.set('key_filter', params.keyFilter);
   if (params.columns && params.columns.length > 0) qs.set('columns', params.columns.join(','));
-  if (params.keyColumns && params.keyColumns.length > 0) qs.set('key_columns', params.keyColumns.join(','));
+  if (params.keyColumns !== undefined) {
+    qs.set('key_columns', params.keyColumns.length > 0 ? params.keyColumns.join(',') : '__NONE__');
+  }
   if (params.extraParams) {
     Object.entries(params.extraParams).forEach(([k, v]) => {
       if (v !== undefined && v !== '') qs.set(k, v);
@@ -94,7 +96,9 @@ export async function downloadServerCsv(params: StreamCsvParams): Promise<boolea
       if (params.sourceId) qs.set('source_id', params.sourceId);
       if (params.keyFilter) qs.set('key_filter', params.keyFilter);
       if (params.columns && params.columns.length > 0) qs.set('columns', params.columns.join(','));
-      if (params.keyColumns && params.keyColumns.length > 0) qs.set('key_columns', params.keyColumns.join(','));
+      if (params.keyColumns !== undefined) {
+        qs.set('key_columns', params.keyColumns.length > 0 ? params.keyColumns.join(',') : '__NONE__');
+      }
       if (params.filename) qs.set('filename', params.filename);
       if (params.extraParams) {
         Object.entries(params.extraParams).forEach(([k, v]) => {
@@ -171,7 +175,7 @@ export function useServerPaginatedRows<T = Record<string, any>>({
   const [isLoading, setIsLoading] = useState(false);
 
   const colsKey = (columns || []).join(',');
-  const keysKey = (keyColumns || []).join(',');
+  const keysKey = keyColumns !== undefined ? (keyColumns.length > 0 ? keyColumns.join(',') : '__NONE__') : '';
   const extraKey = extraParams ? JSON.stringify(extraParams) : '';
 
   const needsServerFetch =
@@ -232,9 +236,10 @@ export function useServerPaginatedRows<T = Record<string, any>>({
   }
 
   const start = (Math.max(1, page) - 1) * pageSize;
+  const trimmedFilter = Boolean(keyFilter.trim());
   return {
     rows: fallbackRows.slice(start, start + pageSize),
-    totalRows: Math.max(fallbackRows.length, serverTotalCount || 0),
+    totalRows: trimmedFilter ? fallbackRows.length : Math.max(fallbackRows.length, serverTotalCount || 0),
     isLoading,
   };
 }

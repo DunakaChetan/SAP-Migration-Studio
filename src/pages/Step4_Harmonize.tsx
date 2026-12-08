@@ -115,7 +115,7 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useMigration } from '@/store/migration-store';
-import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, dedupeTableColumns } from '@/components/shared/TableFilterToolbar';
+import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, dedupeTableColumns, useTableSearchFields } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 
@@ -1054,6 +1054,22 @@ export function Step4Harmonize() {
       setSelectedOutputTables(new Set(['Harmonized Output']));
     }
   }, [extractedTables.length, extractedTables[0]?.table_name]);
+
+  const harmonizeSearchFieldsPool = useMemo(() => {
+    const outRows = result?.final_table || [];
+    const baseTables: TableInfo[] = extractedTables.length > 0
+      ? extractedTables
+      : [{ table_name: 'Harmonized Output', columns: result?.columns || [] }];
+    const visible = baseTables.filter((t) => selectedOutputTables.has(t.table_name));
+    const active = visible.length > 0 ? visible : baseTables;
+    const cols = active.flatMap((t) => getTableDisplayData(t, outRows, state.mapping).columns);
+    return dedupeTableColumns(cols);
+  }, [extractedTables, selectedOutputTables, result, state.mapping]);
+
+  const {
+    selectedSearchFields: harmSearchFields,
+    setSelectedSearchFields: setHarmSearchFields,
+  } = useTableSearchFields(harmonizeSearchFieldsPool, sapObject || state.obj);
 
   // Editable Rule Config (Inline box per rule)
   const [ruleConfig, setRuleConfig] = useState<Record<string, RuleItemConfig>>({ ...DEFAULT_RULE_CONFIG });
@@ -2589,7 +2605,7 @@ export function Step4Harmonize() {
           : [{ table_name: 'Harmonized Output', columns: result.columns }];
         const visibleTables = allTables.filter((t: any) => selectedOutputTables.has(t.table_name));
         const allKeyColumns = detectKeyColumns(allTables.flatMap((t: any) => t.columns));
-        const filteredRows = filterRowsByKey(outputRows, outputKeyFilter, allKeyColumns);
+        const filteredRows = filterRowsByKey(outputRows, outputKeyFilter, harmSearchFields, state.mapping);
 
         return (
           <div className="mt-6 space-y-4">
@@ -2621,9 +2637,9 @@ export function Step4Harmonize() {
                               targetObject: sapObject || state.obj,
                               mockCycle: state.activeMock || 'mock-0',
                               keyFilter: outputKeyFilter,
-                              keyColumns: allKeyColumns,
+                              keyColumns: harmSearchFields,
                               filename: 'harmonized.csv',
-                              fallbackRows: outputRows,
+                              fallbackRows: filteredRows,
                             })
                           }
                         >
@@ -2655,8 +2671,18 @@ export function Step4Harmonize() {
                   selectedTables={selectedOutputTables}
                   onSelectedTablesChange={setSelectedOutputTables}
                   keyFilterValue={outputKeyFilter}
-                  onKeyFilterChange={setOutputKeyFilter}
+                  onKeyFilterChange={(val) => {
+                    setOutputKeyFilter(val);
+                    setTablePages({});
+                  }}
                   keyColumns={allKeyColumns}
+                  availableFields={harmonizeSearchFieldsPool}
+                  selectedSearchFields={harmSearchFields}
+                  onSelectedSearchFieldsChange={(fields) => {
+                    setHarmSearchFields(fields);
+                    setTablePages({});
+                  }}
+                  targetObject={sapObject || state.obj}
                   accentColor="purple"
                 />
                 {visibleTables.length === 0 ? (
@@ -2674,6 +2700,7 @@ export function Step4Harmonize() {
                         title={`Harmonized: ${t.table_name}`}
                         tableCols={tableCols}
                         allKeyColumns={allKeyColumns}
+                        searchColumns={harmSearchFields}
                         fallbackRows={tableRows}
                         serverTotalCount={state.totalCounts?.harmonized || outputRows.length}
                         currentPage={currentPage}

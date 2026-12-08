@@ -19,7 +19,7 @@ import {
   Search, FileText, Sliders, FileJson, FileSpreadsheet, ChevronLeft, ChevronRight, RotateCcw, Pencil,
   ShieldAlert
 } from 'lucide-react';
-import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, resolveItemKey } from '@/components/shared/TableFilterToolbar';
+import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, resolveItemKey, dedupeTableColumns, useTableSearchFields } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 
@@ -350,6 +350,21 @@ export function Step6Cleanse() {
   const summary = (state.cleansingSummary || null) as CleanserSummary | null;
   const cleanedRows = state.cleaned || [];
   const has = cleanedRows.length > 0;
+
+  const cleanseSearchFieldsPool = useMemo(() => {
+    const baseTables: TableInfo[] = extractedTables.length > 0
+      ? extractedTables
+      : [{ table_name: 'Cleansed Records', columns: Object.keys(cleanedRows[0] || {}) }];
+    const visible = baseTables.filter((t) => selectedCleanseTables.has(t.table_name));
+    const active = visible.length > 0 ? visible : baseTables;
+    const cols = active.flatMap((t) => getTableDisplayData(t, cleanedRows, state.mapping).columns);
+    return dedupeTableColumns(cols);
+  }, [extractedTables, selectedCleanseTables, cleanedRows, state.mapping]);
+
+  const {
+    selectedSearchFields: cleanseSearchFields,
+    setSelectedSearchFields: setCleanseSearchFields,
+  } = useTableSearchFields(cleanseSearchFieldsPool, state.obj);
 
   // Auto-fetch Step 5 validation rules on mount (guarded against infinite re-render loops)
   useEffect(() => {
@@ -2259,7 +2274,7 @@ export function Step6Cleanse() {
             : [{ table_name: 'Cleansed Records', columns: Object.keys(cleanedRows[0] || {}) }];
           const visibleTables = allTables.filter((t: any) => selectedCleanseTables.has(t.table_name));
           const allKeyColumns = detectKeyColumns(allTables.flatMap((t: any) => t.columns));
-          const filteredRows = filterRowsByKey(cleanedRows, cleanseKeyFilter, allKeyColumns);
+          const filteredRows = filterRowsByKey(cleanedRows, cleanseKeyFilter, cleanseSearchFields, state.mapping);
 
           return (
             <div className="space-y-4">
@@ -2291,9 +2306,9 @@ export function Step6Cleanse() {
                         targetObject: state.obj,
                         mockCycle: state.activeMock || 'mock-0',
                         keyFilter: cleanseKeyFilter,
-                        keyColumns: allKeyColumns,
+                        keyColumns: cleanseSearchFields,
                         filename: 'cleaned.csv',
-                        fallbackRows: cleanedRows,
+                        fallbackRows: filteredRows,
                       })
                     }
                   >
@@ -2325,8 +2340,18 @@ export function Step6Cleanse() {
                     selectedTables={selectedCleanseTables}
                     onSelectedTablesChange={setSelectedCleanseTables}
                     keyFilterValue={cleanseKeyFilter}
-                    onKeyFilterChange={setCleanseKeyFilter}
+                    onKeyFilterChange={(val) => {
+                      setCleanseKeyFilter(val);
+                      setTablePages({});
+                    }}
                     keyColumns={allKeyColumns}
+                    availableFields={cleanseSearchFieldsPool}
+                    selectedSearchFields={cleanseSearchFields}
+                    onSelectedSearchFieldsChange={(fields) => {
+                      setCleanseSearchFields(fields);
+                      setTablePages({});
+                    }}
+                    targetObject={state.obj}
                     accentColor="violet"
                   />
                   {visibleTables.length === 0 ? (
@@ -2343,6 +2368,7 @@ export function Step6Cleanse() {
                           title={`Cleansed: ${t.table_name}`}
                           tableCols={tableCols}
                           allKeyColumns={allKeyColumns}
+                          searchColumns={cleanseSearchFields}
                           fallbackRows={tableRows}
                           serverTotalCount={state.totalCounts?.cleaned || cleanedRows.length}
                           currentPage={currentPage}

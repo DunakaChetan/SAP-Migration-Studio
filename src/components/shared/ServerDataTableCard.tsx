@@ -8,6 +8,7 @@ export interface ServerDataTableCardProps {
   title: string;
   tableCols: string[];
   allKeyColumns: string[];
+  searchColumns?: string[];
   fallbackRows: Record<string, any>[];
   serverTotalCount: number;
   currentPage: number;
@@ -32,6 +33,7 @@ export function ServerDataTableCard({
   title,
   tableCols,
   allKeyColumns,
+  searchColumns,
   fallbackRows,
   serverTotalCount,
   currentPage,
@@ -54,6 +56,8 @@ export function ServerDataTableCard({
   const effectiveTotal = Math.max(fallbackRows.length, serverTotalCount || 0);
   const useServer = Boolean(projectId && effectiveTotal > fallbackRows.length);
 
+  const activeSearchColumns = searchColumns !== undefined ? searchColumns : allKeyColumns;
+
   const { rows: pageRows, totalRows } = useServerPaginatedRows({
     enabled: useServer,
     endpoint,
@@ -66,7 +70,7 @@ export function ServerDataTableCard({
     pageSize: 15,
     keyFilter,
     columns: tableCols,
-    keyColumns: allKeyColumns,
+    keyColumns: activeSearchColumns,
     fallbackRows,
     serverTotalCount: effectiveTotal,
   });
@@ -95,7 +99,7 @@ export function ServerDataTableCard({
               sourceId,
               keyFilter,
               columns: tableCols,
-              keyColumns: allKeyColumns,
+              keyColumns: activeSearchColumns,
               filename: exportFilename,
               fallbackRows,
             })

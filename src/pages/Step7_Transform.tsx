@@ -108,7 +108,7 @@ import {
   Save, Check, Bot, Sparkles, X, Trash2, Pencil, Plus, Layers,
   ListFilter, CheckSquare, Square, RotateCcw
 } from 'lucide-react';
-import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, resolveItemKey } from '@/components/shared/TableFilterToolbar';
+import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, resolveItemKey, dedupeTableColumns, useTableSearchFields } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 
@@ -691,6 +691,21 @@ export function Step7Transform() {
       setSelectedOutputTables(new Set(['Transformed Output']));
     }
   }, [extractedTables.length, extractedTables[0]?.table_name]);
+
+  const transformSearchFieldsPool = useMemo(() => {
+    const baseTables: TableInfo[] = extractedTables.length > 0
+      ? extractedTables
+      : [{ table_name: 'Transformed Output', columns: Object.keys(transformedRows[0] || {}) }];
+    const visible = baseTables.filter((t) => selectedOutputTables.has(t.table_name));
+    const active = visible.length > 0 ? visible : baseTables;
+    const cols = active.flatMap((t) => getTableDisplayData(t, transformedRows, state.mapping).columns);
+    return dedupeTableColumns(cols);
+  }, [extractedTables, selectedOutputTables, transformedRows, state.mapping]);
+
+  const {
+    selectedSearchFields: transformSearchFields,
+    setSelectedSearchFields: setTransformSearchFields,
+  } = useTableSearchFields(transformSearchFieldsPool, state.obj);
 
   // Compute all available unique fields across extractedTables, cleaned rows, and transformed rows
   const allAvailableFields = useMemo(() => {
@@ -1457,7 +1472,7 @@ export function Step7Transform() {
               : [{ table_name: 'Transformed Output', columns: Object.keys(transformedRows[0] || {}) }];
             const visibleTables = allTables.filter((t: any) => selectedOutputTables.has(t.table_name));
             const allKeyColumns = detectKeyColumns(allTables.flatMap((t: any) => t.columns));
-            const filteredRows = filterRowsByKey(transformedRows, outputKeyFilter, allKeyColumns);
+            const filteredRows = filterRowsByKey(transformedRows, outputKeyFilter, transformSearchFields, state.mapping);
 
             return (
               <div className="space-y-4">
@@ -1502,8 +1517,18 @@ export function Step7Transform() {
                       selectedTables={selectedOutputTables}
                       onSelectedTablesChange={setSelectedOutputTables}
                       keyFilterValue={outputKeyFilter}
-                      onKeyFilterChange={setOutputKeyFilter}
+                      onKeyFilterChange={(val) => {
+                        setOutputKeyFilter(val);
+                        setTablePages({});
+                      }}
                       keyColumns={allKeyColumns}
+                      availableFields={transformSearchFieldsPool}
+                      selectedSearchFields={transformSearchFields}
+                      onSelectedSearchFieldsChange={(fields) => {
+                        setTransformSearchFields(fields);
+                        setTablePages({});
+                      }}
+                      targetObject={state.obj}
                       accentColor="violet"
                     />
                     {visibleTables.length === 0 ? (
@@ -1521,6 +1546,7 @@ export function Step7Transform() {
                             title={`Transformed: ${t.table_name}`}
                             tableCols={tableCols}
                             allKeyColumns={allKeyColumns}
+                            searchColumns={transformSearchFields}
                             fallbackRows={tableRows}
                             serverTotalCount={state.totalCounts?.transformed || transformedRows.length}
                             currentPage={currentPage}

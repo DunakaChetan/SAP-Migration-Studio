@@ -491,6 +491,106 @@ def load_stage_dataset(
         return {"rows": [], "tables": [], "meta": {}}
 
 
+_SEARCH_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("KUNNR", "BPEXT", "CUSTOMER_NUMBER", "CUSTOMER_ID", "PARTY_NUMBER", "ACCOUNT_NUMBER", "PARTNER", "BU_PARTNER", "BPID", "CUNO", "CUSTOMER"),
+    ("LIFNR", "VENDOR_NUMBER", "VENDOR_ID", "SUPPLIER_NUMBER", "SUPPLIER_ID", "VENDOR"),
+    ("MATNR", "MATERIAL_NUMBER", "MATERIAL_ID", "PART_NUMBER", "MATERIAL"),
+    ("NAMEORG1", "NAME1", "PARTY_NAME", "ORGANIZATION_NAME", "CUSTOMER_NAME", "VENDOR_NAME", "NAMA", "NAMN", "NAME"),
+    ("STREET", "STRAS", "ADDRESS1", "ADDR1", "ADD1", "CADR"),
+    ("CITY", "CITY1", "CITY2", "HOME_CITY", "ORT01"),
+    ("STATE", "REGION", "REGIO", "UF", "STAT"),
+    ("POST_CODE1", "POSTAL_CODE", "PSTLZ", "POSTCODE", "POST_CODE", "ZIP", "ZIP_CODE", "PSTC"),
+    ("COUNTRY", "LAND1", "COUNTRY_CODE", "CTRY"),
+    ("SMTP_ADDR", "EMAIL", "EMAIL_ADDRESS", "MAIL"),
+    ("TELNR_LONG", "PHONE", "TELF1", "PHONE_NUMBER", "TELEPHONE", "TELP"),
+    ("BUKRS", "COMPANY_CODE", "ORG_ID"),
+    ("VKORG", "SALES_ORG", "SLSO"),
+    ("VTWEG", "DIST_CHANNEL", "DIST"),
+    ("SPART", "DIVISION", "DIVI"),
+    ("AKONT", "RECON_ACCOUNT", "RECON"),
+    ("WAERS", "CURRENCY", "CURRENCY_CODE", "CURR"),
+    ("ZTERM", "PAYMENT_TERMS", "PAY_TERMS", "PAYM", "PYMT"),
+    ("KLIMK", "CREDIT_LIMIT", "CREDLIM"),
+)
+
+_SYNONYM_MAP: Dict[str, tuple[str, ...]] = {}
+for _grp in _SEARCH_SYNONYM_GROUPS:
+    for _tok in _grp:
+        _SYNONYM_MAP[_tok] = _grp
+
+
+def _resolve_search_columns(
+    rows: Sequence[Dict[str, Any]],
+    requested_cols: Optional[Sequence[str]],
+) -> List[str]:
+    """
+    Resolve requested column names once against the actual keys present in `rows`
+    (exact -> case-insensitive -> base name -> SAP/ERP synonym).
+    """
+    sample_keys: List[str] = []
+    seen_keys: set[str] = set()
+    for r in rows[:20]:
+        if isinstance(r, dict):
+            for k in r.keys():
+                ks = str(k)
+                if ks not in seen_keys and not ks.startswith("_"):
+                    seen_keys.add(ks)
+                    sample_keys.append(ks)
+    if not sample_keys:
+        return []
+
+    lower_to_key: Dict[str, str] = {k.lower(): k for k in sample_keys}
+    base_to_keys: Dict[str, List[str]] = {}
+    for k in sample_keys:
+        clean = re.sub(r"^\[\d+\]\s*", "", k).strip()
+        base = clean.split(".")[-1].strip().upper()
+        base_to_keys.setdefault(base, []).append(k)
+
+    if not requested_cols:
+        # Default fallback when caller did not constrain fields: prefer primary key columns if present
+        pk_cols: List[str] = []
+        for cand in _COMMON_KEY_FIELDS:
+            for k in base_to_keys.get(cand, ()):
+                if k not in pk_cols:
+                    pk_cols.append(k)
+        return pk_cols if pk_cols else sample_keys
+
+    resolved: List[str] = []
+    seen_resolved: set[str] = set()
+
+    def _add(col_name: str) -> None:
+        if col_name not in seen_resolved:
+            seen_resolved.add(col_name)
+            resolved.append(col_name)
+
+    for req in requested_cols:
+        req_s = str(req or "").strip()
+        if not req_s or req_s == "__NONE__":
+            continue
+        if req_s in seen_keys:
+            _add(req_s)
+            continue
+        req_clean = re.sub(r"^\[\d+\]\s*", "", req_s).strip()
+        if req_clean in seen_keys:
+            _add(req_clean)
+            continue
+        low = req_clean.lower()
+        if low in lower_to_key:
+            _add(lower_to_key[low])
+            continue
+        base_up = req_clean.split(".")[-1].strip().upper()
+        if base_up in base_to_keys:
+            for k in base_to_keys[base_up]:
+                _add(k)
+            continue
+        # Synonym resolution (e.g., CUSTOMER_NUMBER -> KUNNR on harmonized/cleansed rows)
+        for syn in _SYNONYM_MAP.get(base_up, ()):
+            for k in base_to_keys.get(syn, ()):
+                _add(k)
+
+    return resolved
+
+
 def filter_rows_by_key(
     rows: Sequence[Dict[str, Any]],
     key_filter: str = "",
@@ -504,42 +604,68 @@ def filter_rows_by_key(
     if not tokens:
         return list(rows)
 
-    exact_or_sub = len(tokens) == 1
-    single_tok = tokens[0] if exact_or_sub else ""
-    token_set = set(tokens)
-    cols = [c for c in (key_columns or []) if c]
+    explicit_cols = [c for c in (key_columns or []) if c] if key_columns is not None else None
+    if explicit_cols is not None and (len(explicit_cols) == 0 or explicit_cols == ["__NONE__"]):
+        return []
 
+    target_cols = tuple(_resolve_search_columns(rows, explicit_cols))
+    if not target_cols:
+        return []
+
+    n_tokens = len(tokens)
     filtered: List[Dict[str, Any]] = []
+
+    if n_tokens == 1:
+        single_tok = tokens[0]
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for col in target_cols:
+                val = row.get(col)
+                if val is not None and single_tok in str(val).lower():
+                    filtered.append(row)
+                    break
+        return filtered
+
+    if n_tokens > 25:
+        # High-volume batch ID paste: O(1) hash lookup supporting zero-padded SAP keys
+        token_set = set(tokens)
+        unpadded_set = {(t.lstrip("0") or "0") for t in tokens if t.isdigit()}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for col in target_cols:
+                val = row.get(col)
+                if val is None:
+                    continue
+                sval = str(val).strip().lower()
+                if not sval:
+                    continue
+                if sval in token_set or (unpadded_set and sval.isdigit() and (sval.lstrip("0") or "0") in unpadded_set):
+                    filtered.append(row)
+                    break
+        return filtered
+
+    # Small multi-token list (2..25): allow substring match for user convenience
+    tok_tuple = tuple(tokens)
     for row in rows:
         if not isinstance(row, dict):
             continue
-        candidate_cols = cols
-        if not candidate_cols:
-            candidate_cols = [
-                k for k in row.keys()
-                if isinstance(k, str) and not k.startswith("_")
-            ]
-
         matched = False
-        for col in candidate_cols:
-            if col not in row:
-                continue
+        for col in target_cols:
             val = row.get(col)
             if val is None:
                 continue
-            sval = str(val).strip().lower()
+            sval = str(val).lower()
             if not sval:
                 continue
-            if exact_or_sub:
-                if single_tok in sval:
+            for tok in tok_tuple:
+                if tok in sval:
                     matched = True
                     break
-            else:
-                if sval in token_set:
-                    matched = True
-                    break
-        if matched:
-            filtered.append(row)
+            if matched:
+                filtered.append(row)
+                break
     return filtered
 
 

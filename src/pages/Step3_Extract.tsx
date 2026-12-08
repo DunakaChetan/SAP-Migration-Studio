@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import ReactECharts from 'echarts-for-react';
 import { jsPDF } from 'jspdf';
-import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, dedupeTableColumns } from '@/components/shared/TableFilterToolbar';
+import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, dedupeTableColumns, useTableSearchFields } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 import { OBJS } from '@/data/sap-schemas';
@@ -234,6 +234,17 @@ export function Step3Extract() {
       setSelectedTables(new Set([activeTables[0].table_name]));
     }
   }, [activeTables.length, activeTables[0]?.table_name]);
+
+  const extractSearchFieldsPool = useMemo(() => {
+    const visible = activeTables.filter((t) => selectedTables.has(t.table_name));
+    const srcTbls = visible.length > 0 ? visible : activeTables;
+    return dedupeTableColumns(srcTbls.flatMap((t) => t.columns || []));
+  }, [activeTables, selectedTables]);
+
+  const {
+    selectedSearchFields: extractSearchFields,
+    setSelectedSearchFields: setExtractSearchFields,
+  } = useTableSearchFields(extractSearchFieldsPool, state.obj);
 
   // Auto-hydrate EDA stats and tables if state has extracted data but missing metrics on page switch
   useEffect(() => {
@@ -2182,9 +2193,9 @@ export function Step3Extract() {
                   ? activeTables
                   : groupRowsBySAPStructure(activeRows, state.obj, activeMappings);
                 const visibleTables = allTables.filter((t: any) => selectedTables.has(t.table_name));
-                // Collect all key columns across all tables for filtering
+                // Collect all key columns across all tables for KEY icon display
                 const allKeyColumns = detectKeyColumns(allTables.flatMap((t: any) => t.columns));
-                const filteredRows = filterRowsByKey(activeRows, keyFilterValue, allKeyColumns);
+                const filteredRows = filterRowsByKey(activeRows, keyFilterValue, extractSearchFields, activeMappings);
 
                 return (
                   <div className="space-y-4">
@@ -2217,9 +2228,9 @@ export function Step3Extract() {
                               mockCycle: state.activeMock || 'mock-0',
                               stage: 'extract',
                               keyFilter: keyFilterValue,
-                              keyColumns: allKeyColumns,
+                              keyColumns: extractSearchFields,
                               filename: `${activeSourceTitle.replace(/[\s/]+/g, '_').toLowerCase()}_extracted.csv`,
-                              fallbackRows: activeRows,
+                              fallbackRows: filteredRows,
                             })
                           }
                         >
@@ -2251,8 +2262,18 @@ export function Step3Extract() {
                           selectedTables={selectedTables}
                           onSelectedTablesChange={setSelectedTables}
                           keyFilterValue={keyFilterValue}
-                          onKeyFilterChange={setKeyFilterValue}
+                          onKeyFilterChange={(val) => {
+                            setKeyFilterValue(val);
+                            setTablePages({});
+                          }}
                           keyColumns={allKeyColumns}
+                          availableFields={extractSearchFieldsPool}
+                          selectedSearchFields={extractSearchFields}
+                          onSelectedSearchFieldsChange={(fields) => {
+                            setExtractSearchFields(fields);
+                            setTablePages({});
+                          }}
+                          targetObject={state.obj}
                           accentColor="cyan"
                         />
                         {visibleTables.length === 0 ? (
@@ -2269,6 +2290,7 @@ export function Step3Extract() {
                                 title={`Extracted: ${t.table_name} (${activeSourceTitle})`}
                                 tableCols={tableCols}
                                 allKeyColumns={allKeyColumns}
+                                searchColumns={extractSearchFields}
                                 fallbackRows={tableRows}
                                 serverTotalCount={state.totalCounts?.extracted || activeRows.length}
                                 currentPage={currentPage}

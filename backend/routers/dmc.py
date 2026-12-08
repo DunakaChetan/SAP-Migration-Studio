@@ -10,6 +10,7 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from services.dataset_store import parse_csv_param
 from services.dmc_export_service import (
     generate_dmc_xlsx_bytes,
     generate_dmc_xml_bytes,
@@ -68,6 +69,7 @@ def get_sheet_rows(
     page: int = 1,
     page_size: int = 15,
     key_filter: str = "",
+    key_columns: Optional[str] = None,
 ):
     """Paginate rows of a single DMC migration sheet without transferring all sheets."""
     try:
@@ -79,6 +81,7 @@ def get_sheet_rows(
             page=page,
             page_size=page_size,
             key_filter=key_filter,
+            key_columns=parse_csv_param(key_columns),
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))

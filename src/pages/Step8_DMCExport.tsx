@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMigration } from '@/store/migration-store';
 import { useToast } from '@/components/ui/toast';
@@ -32,6 +32,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
+import { FieldSearchControls, useTableSearchFields, filterRowsByKey } from '@/components/shared/TableFilterToolbar';
 
 const API_BASE = (import.meta.env.VITE_BACKEND_URL || '').replace(/\/+$/, '');
 
@@ -99,6 +100,7 @@ export function Step8DMCExport() {
   const [prepared, setPrepared] = useState<DMCPrepareResponse | null>(null);
   const [activeSheetName, setActiveSheetName] = useState<string>('');
   const [sheetPages, setSheetPages] = useState<Record<string, number>>({});
+  const [sheetKeyFilter, setSheetKeyFilter] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [downloadingFmt, setDownloadingFmt] = useState<'xlsx' | 'xml' | null>(null);
 
@@ -235,6 +237,24 @@ export function Step8DMCExport() {
     prepared?.sheets[0] ||
     null;
 
+  const activeCols = useMemo(
+    () => (activeSheet ? activeSheet.matched_columns.map((c) => c.field) : []),
+    [activeSheet]
+  );
+  const activeKeyCols = useMemo(
+    () => (activeSheet ? activeSheet.matched_columns.filter((c) => c.is_key).map((c) => c.field) : []),
+    [activeSheet]
+  );
+  const {
+    selectedSearchFields: dmcSearchFields,
+    setSelectedSearchFields: setDmcSearchFields,
+  } = useTableSearchFields(activeCols, prepared?.object_name || state.obj);
+
+  const filteredPreviewFallback = useMemo(
+    () => filterRowsByKey(activeSheet?.preview_rows || [], sheetKeyFilter, dmcSearchFields),
+    [activeSheet, sheetKeyFilter, dmcSearchFields]
+  );
+
   const currentSheetPage = activeSheet ? (sheetPages[activeSheet.sheet_name] || 1) : 1;
   const { rows: paginatedPreviewRows, totalRows: activeSheetTotalRows } = useServerPaginatedRows({
     enabled: Boolean(state.projectId && activeSheet && activeSheet.row_count > (activeSheet.preview_rows?.length || 0)),
@@ -245,15 +265,13 @@ export function Step8DMCExport() {
     sheetName: activeSheet?.sheet_name || '',
     page: currentSheetPage,
     pageSize: 15,
-    fallbackRows: activeSheet?.preview_rows || [],
+    keyFilter: sheetKeyFilter,
+    keyColumns: dmcSearchFields,
+    fallbackRows: filteredPreviewFallback,
     serverTotalCount: activeSheet?.row_count || 0,
   });
 
   const hasData = Boolean(prepared && prepared.sheets.length > 0);
-  const activeCols = activeSheet ? activeSheet.matched_columns.map((c) => c.field) : [];
-  const activeKeyCols = activeSheet
-    ? activeSheet.matched_columns.filter((c) => c.is_key).map((c) => c.field)
-    : [];
 
   return (
     <PageLayout>
@@ -567,6 +585,28 @@ export function Step8DMCExport() {
                   })}
                 </div>
 
+                <div className="p-3 rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)]/30">
+                  <FieldSearchControls
+                    availableFields={activeCols}
+                    selectedFields={dmcSearchFields}
+                    onSelectedFieldsChange={(fields) => {
+                      setDmcSearchFields(fields);
+                      if (activeSheet) {
+                        setSheetPages(prev => ({ ...prev, [activeSheet.sheet_name]: 1 }));
+                      }
+                    }}
+                    keyFilterValue={sheetKeyFilter}
+                    onKeyFilterChange={(val) => {
+                      setSheetKeyFilter(val);
+                      if (activeSheet) {
+                        setSheetPages(prev => ({ ...prev, [activeSheet.sheet_name]: 1 }));
+                      }
+                    }}
+                    targetObject={prepared?.object_name || state.obj}
+                    accentColor="teal"
+                  />
+                </div>
+
                 <div className="rounded-xl border border-[var(--border)] overflow-hidden">
                   <DataTable
                     rows={paginatedPreviewRows}
@@ -578,6 +618,7 @@ export function Step8DMCExport() {
                     totalRows={activeSheetTotalRows}
                     pageSize={15}
                     onPageChange={(newPage) => setSheetPages(prev => ({ ...prev, [activeSheet.sheet_name]: newPage }))}
+                    isFiltered={!!sheetKeyFilter}
                     accentColor="teal"
                   />
                 </div>

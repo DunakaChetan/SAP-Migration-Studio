@@ -1,7 +1,8 @@
 import io
 import csv
 import logging
-from typing import Dict, List, Any, Optional
+import re
+from typing import Dict, List, Any, Optional, Sequence
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form
 from fastapi.responses import Response
@@ -16,6 +17,7 @@ from services.dataset_store import (
     extract_row_primary_key,
     get_cached,
     load_stage_dataset,
+    parse_csv_param,
     resolve_object_id,
     set_cached,
     stream_csv_response,
@@ -246,10 +248,29 @@ def _filter_validated_items(
     status_filter: str = "ALL",
     key_filter: str = "",
     rule_filter: str = "",
+    key_columns: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     st_f = (status_filter or "ALL").strip().upper()
     rule_f = (rule_filter or "").strip().upper()
-    key_q = (key_filter or "").strip().lower()
+    raw_q = (key_filter or "").strip().lower()
+    tokens = [t.strip() for t in re.split(r"[\s,;]+", raw_q) if t.strip()] if raw_q else []
+
+    explicit_cols = [c.strip().lower() for c in (key_columns or []) if c and c.strip()] if key_columns is not None else None
+    if tokens and explicit_cols is not None and (len(explicit_cols) == 0 or explicit_cols == ["__none__"]):
+        return []
+
+    # Default to Primary Key search ONLY (never row index)
+    if not explicit_cols:
+        check_pk, check_field, check_rule, check_msg, check_status = True, False, False, False, False
+    else:
+        col_set = set(explicit_cols)
+        check_pk = bool(col_set & {"primary key", "primary_key", "key", "kunnr", "lifnr", "matnr", "bpext", "partner", "customer_number", "vendor_number", "material_number"})
+        check_field = bool(col_set & {"field", "fields", "column"})
+        check_rule = bool(col_set & {"rule", "rules", "rule_code"})
+        check_msg = bool(col_set & {"message", "reason", "issue", "details"})
+        check_status = bool(col_set & {"status", "st", "severity"})
+
+    tok_set = set(tokens) if len(tokens) > 25 else None
     out: List[Dict[str, Any]] = []
     for v in validated:
         if st_f != "ALL" and str(v.get("st", "")).upper() != st_f:
@@ -258,12 +279,26 @@ def _filter_validated_items(
             all_issues = (v.get("errs") or []) + (v.get("warns") or [])
             if not any(str(iss.get("rule", "")).upper() == rule_f for iss in all_issues):
                 continue
-        if key_q:
-            pk = str(v.get("primary_key", "")).lower()
-            idx_s = str((v.get("idx") or 0) + 1)
-            msg_blob = " ".join(str(i.get("m", "")) + " " + str(i.get("f", "")) for i in (v.get("errs") or []) + (v.get("warns") or [])).lower()
-            if key_q not in pk and key_q not in idx_s and key_q not in msg_blob:
-                continue
+        if tokens:
+            candidates: List[str] = []
+            if check_pk:
+                candidates.append(str(v.get("primary_key", "")).lower())
+            if check_status:
+                candidates.append(str(v.get("st", "")).lower())
+            if check_field or check_rule or check_msg:
+                for iss in (v.get("errs") or []) + (v.get("warns") or []):
+                    if check_field:
+                        candidates.append(str(iss.get("f", "")).lower())
+                    if check_rule:
+                        candidates.append(str(iss.get("rule", "")).lower())
+                    if check_msg:
+                        candidates.append(str(iss.get("m", "")).lower())
+            if tok_set is not None:
+                if not any(c and c.strip() in tok_set for c in candidates):
+                    continue
+            else:
+                if not any(tok in c for c in candidates if c for tok in tokens):
+                    continue
         out.append(v)
     return out
 
@@ -441,6 +476,7 @@ def get_validate_rows_page(
     status_filter: str = "ALL",
     key_filter: str = "",
     rule_filter: str = "",
+    key_columns: Optional[str] = None,
 ):
     try:
         client = supabase_service.get_client()
@@ -458,6 +494,7 @@ def get_validate_rows_page(
             status_filter=status_filter,
             key_filter=key_filter,
             rule_filter=rule_filter,
+            key_columns=parse_csv_param(key_columns),
         )
         total_rows = len(filtered)
         safe_size = max(1, min(int(page_size or 15), 200))
@@ -486,6 +523,7 @@ def export_validation_errors_csv(
     status_filter: str = "ALL",
     key_filter: str = "",
     rule_filter: str = "",
+    key_columns: Optional[str] = None,
     filename: str = "validation_results.csv",
 ):
     try:
@@ -505,6 +543,7 @@ def export_validation_errors_csv(
             status_filter=status_filter,
             key_filter=key_filter,
             rule_filter=rule_filter,
+            key_columns=parse_csv_param(key_columns),
         )
         source_rows = get_cached(f"validate_source|{project_id}|{target_object.upper()}|{mc}") or []
         export_rows: List[Dict[str, Any]] = []

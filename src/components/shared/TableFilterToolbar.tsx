@@ -1,5 +1,5 @@
-import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { Search, ChevronDown, ChevronUp, Check, X, Layers, CheckCheck, Hash, Plus, CornerDownLeft } from 'lucide-react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import { Search, ChevronDown, ChevronUp, Check, X, Layers, CheckCheck, Key, Plus, SlidersHorizontal, AlertCircle } from 'lucide-react';
 
 /* ─── Main Primary Key Column Detection ─── */
 const MAIN_KEY_PATTERNS = [
@@ -116,37 +116,122 @@ export interface TableInfo {
   row_count?: number;
 }
 
-interface TableFilterToolbarProps {
+/**
+ * Pick the single highest-priority business key column from `columns` to use as the default search field.
+ */
+export function detectPrimarySearchKey(columns: string[], targetObject?: string): string {
+  if (!columns || columns.length === 0) return '';
+  const obj = (targetObject || '').toUpperCase();
+  const objKey = obj.includes('VENDOR') || obj.includes('SUPPLIER')
+    ? 'VENDOR'
+    : obj.includes('MATERIAL') || obj.includes('PRODUCT')
+      ? 'MATERIAL'
+      : obj.includes('CUSTOMER')
+        ? 'CUSTOMER'
+        : '';
+
+  const priorityOrder = [
+    ...(OBJECT_PRIMARY_KEY_ORDER[objKey] || []),
+    ...MAIN_KEY_PATTERNS,
+    'PRIMARY KEY',
+    'PRIMARY_KEY',
+    'ID',
+  ];
+
+  for (const cand of priorityOrder) {
+    const match = columns.find((col) => {
+      const clean = col.replace(/^\[\d+\]\s*/, '').trim().toUpperCase();
+      const base = clean.split('.').pop()?.trim() || clean;
+      return clean === cand || base === cand;
+    });
+    if (match) return match;
+  }
+
+  const keyMatches = columns.filter(isKeyColumn);
+  return keyMatches.length > 0 ? keyMatches[0] : columns[0];
+}
+
+/**
+ * Manages user-selected search fields for any data table, defaulting strictly to the primary key field.
+ */
+export function useTableSearchFields(availableFields: string[], targetObject?: string) {
+  const fieldsSig = availableFields.join('|');
+  const defaultKey = useMemo(
+    () => detectPrimarySearchKey(availableFields, targetObject),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [fieldsSig, targetObject]
+  );
+
+  const [selectedSearchFields, setSelectedSearchFieldsState] = useState<string[]>(() =>
+    defaultKey ? [defaultKey] : []
+  );
+  const customizedRef = useRef(false);
+
+  useEffect(() => {
+    if (availableFields.length === 0) {
+      setSelectedSearchFieldsState([]);
+      return;
+    }
+    if (!customizedRef.current) {
+      setSelectedSearchFieldsState(defaultKey ? [defaultKey] : []);
+      return;
+    }
+    setSelectedSearchFieldsState((prev) => {
+      const valid = prev.filter((f) => availableFields.includes(f));
+      if (valid.length === 0 && prev.length > 0) {
+        // Switched to an incompatible table/stage schema; reset cleanly to its primary key
+        customizedRef.current = false;
+        return defaultKey ? [defaultKey] : [];
+      }
+      return valid;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fieldsSig, defaultKey]);
+
+  const setSelectedSearchFields = useCallback((next: string[]) => {
+    customizedRef.current = true;
+    setSelectedSearchFieldsState(next);
+  }, []);
+
+  const resetToKeyField = useCallback(() => {
+    customizedRef.current = false;
+    setSelectedSearchFieldsState(defaultKey ? [defaultKey] : []);
+  }, [defaultKey]);
+
+  return {
+    selectedSearchFields,
+    setSelectedSearchFields,
+    resetToKeyField,
+    defaultKeyField: defaultKey,
+  };
+}
+
+export interface TableFilterToolbarProps {
   tables: TableInfo[];
   selectedTables: Set<string>;
   onSelectedTablesChange: (selected: Set<string>) => void;
   keyFilterValue: string;
   onKeyFilterChange: (value: string) => void;
-  /** Optional: key columns across all tables */
+  /** Key columns across all tables */
   keyColumns?: string[];
+  /** All field names available to search inside the Search Fields selector popup */
+  availableFields?: string[];
+  /** Currently selected fields to search */
+  selectedSearchFields?: string[];
+  onSelectedSearchFieldsChange?: (fields: string[]) => void;
+  targetObject?: string;
   accentColor?: 'indigo' | 'purple' | 'violet' | 'teal' | 'cyan';
 }
 
-/* ─── Helper: Get all unique key columns from tables ─── */
-function getAllKeyColumns(tables: TableInfo[]): string[] {
-  const keys = new Set<string>();
-  tables.forEach(t => {
-    t.columns.forEach(c => {
-      if (isKeyColumn(c)) keys.add(c);
-    });
-  });
-  return Array.from(keys);
-}
-
-/* ─── Multi-Row ID / Key Filtering Engine (Supports Multiple IDs with OR matching) ─── */
+/* ─── Fast Field-Scoped Multi-Value Search Engine ─── */
 export function filterRowsByKey(
   rows: Record<string, any>[],
   keyFilterValue: string,
-  keyColumns: string[] = []
+  searchColumns?: string[],
+  mappings: any[] = []
 ): Record<string, any>[] {
   if (!keyFilterValue || !keyFilterValue.trim()) return rows;
 
-  // Split input into individual tokens (supports space, comma, semicolon, newline separated IDs)
   const tokens = keyFilterValue
     .trim()
     .toLowerCase()
@@ -155,38 +240,123 @@ export function filterRowsByKey(
 
   if (tokens.length === 0) return rows;
 
-  return rows.filter(row => {
-    // If ANY of the search tokens matches ANY key/column in this row, include it (OR condition)
-    return tokens.some(token => {
-      // 1. Check in key columns
-      if (keyColumns && keyColumns.length > 0) {
-        const inKeyCol = keyColumns.some(kc => {
-          const val = String(row[kc] ?? '').toLowerCase();
-          if (val.includes(token)) return true;
-          const base = kc.split('.').pop() || kc;
-          const valBase = String(row[base] ?? '').toLowerCase();
-          return valBase.includes(token);
-        });
-        if (inKeyCol) return true;
+  // Explicit empty selection (user clicked Unselect All) -> match zero rows
+  if (searchColumns !== undefined && (searchColumns.length === 0 || searchColumns[0] === '__NONE__')) {
+    return [];
+  }
+
+  // Pre-resolve selected search field names ONCE against actual keys in `rows`
+  const sampleKeys: string[] = [];
+  const sampleKeySet = new Set<string>();
+  const scanLimit = Math.min(rows.length, 20);
+  for (let i = 0; i < scanLimit; i++) {
+    const r = rows[i];
+    if (!r) continue;
+    for (const k of Object.keys(r)) {
+      if (!k.startsWith('_') && !sampleKeySet.has(k)) {
+        sampleKeySet.add(k);
+        sampleKeys.push(k);
       }
+    }
+  }
+  if (sampleKeys.length === 0) return [];
 
-      // 2. Check in all key-like columns
-      const inAnyKey = Object.entries(row).some(([k, v]) => {
-        if (isKeyColumn(k)) {
-          return String(v ?? '').toLowerCase().includes(token);
-        }
-        return false;
-      });
-      if (inAnyKey) return true;
+  const lowerToKey = new Map<string, string>();
+  const baseToKeys = new Map<string, string[]>();
+  for (const k of sampleKeys) {
+    lowerToKey.set(k.toLowerCase(), k);
+    const clean = k.replace(/^\[\d+\]\s*/, '').trim();
+    const base = (clean.split('.').pop() || clean).toLowerCase();
+    const prev = baseToKeys.get(base) || [];
+    prev.push(k);
+    baseToKeys.set(base, prev);
+  }
 
-      // 3. Fallback: check across all fields in the row
-      return Object.values(row).some(v => {
-        if (typeof v === 'string' || typeof v === 'number') {
-          return String(v).toLowerCase().includes(token);
+  let resolvedCols: string[] = [];
+  if (searchColumns === undefined) {
+    const detected = detectKeyColumns(sampleKeys);
+    resolvedCols = detected.length > 0 ? detected : sampleKeys;
+  } else {
+    const seenRes = new Set<string>();
+    const addCol = (col: string) => {
+      if (!seenRes.has(col)) {
+        seenRes.add(col);
+        resolvedCols.push(col);
+      }
+    };
+
+    for (const req of searchColumns) {
+      if (!req || req === '__NONE__') continue;
+      if (sampleKeySet.has(req)) {
+        addCol(req);
+        continue;
+      }
+      const reqClean = req.replace(/^\[\d+\]\s*/, '').trim();
+      const reqLow = reqClean.toLowerCase();
+      if (lowerToKey.has(reqLow)) {
+        addCol(lowerToKey.get(reqLow)!);
+        continue;
+      }
+      const reqBase = (reqClean.split('.').pop() || reqClean).toLowerCase();
+      if (baseToKeys.has(reqBase)) {
+        baseToKeys.get(reqBase)!.forEach(addCol);
+        continue;
+      }
+      // Check SAP <-> Source mappings if provided
+      for (const m of mappings || []) {
+        const mSrc = String(m?.src || '').replace(/^\[\d+\]\s*/, '').trim().toLowerCase();
+        const mSap = String(m?.sap || '').replace(/^\[\d+\]\s*/, '').trim().toLowerCase();
+        const mSrcBase = mSrc.split('.').pop() || mSrc;
+        const mSapBase = mSap.split('.').pop() || mSap;
+        if (reqLow === mSrc || reqBase === mSrcBase) {
+          if (lowerToKey.has(mSap)) addCol(lowerToKey.get(mSap)!);
+          if (baseToKeys.has(mSapBase)) baseToKeys.get(mSapBase)!.forEach(addCol);
+        } else if (reqLow === mSap || reqBase === mSapBase) {
+          if (lowerToKey.has(mSrc)) addCol(lowerToKey.get(mSrc)!);
+          if (baseToKeys.has(mSrcBase)) baseToKeys.get(mSrcBase)!.forEach(addCol);
         }
-        return false;
-      });
+      }
+      // Check standard SAP / ERP semantic synonyms
+      const syns = FIELD_SYNONYMS[reqLow] || FIELD_SYNONYMS[reqBase] || [];
+      for (const syn of syns) {
+        const synBase = (syn.split('.').pop() || syn).toLowerCase();
+        if (lowerToKey.has(syn.toLowerCase())) addCol(lowerToKey.get(syn.toLowerCase())!);
+        if (baseToKeys.has(synBase)) baseToKeys.get(synBase)!.forEach(addCol);
+      }
+    }
+  }
+
+  if (resolvedCols.length === 0) return [];
+
+  if (tokens.length > 25) {
+    const tokenSet = new Set(tokens);
+    const unpaddedSet = new Set(tokens.filter((t) => /^\d+$/.test(t)).map((t) => t.replace(/^0+/, '') || '0'));
+    return rows.filter((row) => {
+      for (let c = 0; c < resolvedCols.length; c++) {
+        const rawVal = row[resolvedCols[c]];
+        if (rawVal === null || rawVal === undefined) continue;
+        const sval = String(rawVal).trim().toLowerCase();
+        if (!sval) continue;
+        if (tokenSet.has(sval)) return true;
+        if (unpaddedSet.size > 0 && /^\d+$/.test(sval) && unpaddedSet.has(sval.replace(/^0+/, '') || '0')) {
+          return true;
+        }
+      }
+      return false;
     });
+  }
+
+  return rows.filter((row) => {
+    for (let c = 0; c < resolvedCols.length; c++) {
+      const rawVal = row[resolvedCols[c]];
+      if (rawVal === null || rawVal === undefined) continue;
+      const sval = String(rawVal).toLowerCase();
+      if (!sval) continue;
+      for (let t = 0; t < tokens.length; t++) {
+        if (sval.includes(tokens[t])) return true;
+      }
+    }
+    return false;
   });
 }
 
@@ -572,55 +742,85 @@ export function getTableDisplayData(
   };
 }
 
-/* ─── Multi-Tag Row ID Filter Toolbar Component ─── */
-export function TableFilterToolbar({
-  tables,
-  selectedTables,
-  onSelectedTablesChange,
+/* ─── Reusable Field-Scoped Search Input + Field Selector Popup ─── */
+export interface FieldSearchControlsProps {
+  availableFields: string[];
+  selectedFields: string[];
+  onSelectedFieldsChange: (fields: string[]) => void;
+  keyFilterValue: string;
+  onKeyFilterChange: (value: string) => void;
+  targetObject?: string;
+  accentColor?: 'indigo' | 'purple' | 'violet' | 'teal' | 'cyan';
+  className?: string;
+}
+
+export function FieldSearchControls({
+  availableFields,
+  selectedFields,
+  onSelectedFieldsChange,
   keyFilterValue,
   onKeyFilterChange,
-  keyColumns: keyColumnsProp,
+  targetObject,
   accentColor = 'indigo',
-}: TableFilterToolbarProps) {
-  const [isTableDropdownOpen, setIsTableDropdownOpen] = useState(false);
+  className = '',
+}: FieldSearchControlsProps) {
+  const [isFieldPopupOpen, setIsFieldPopupOpen] = useState(false);
+  const [fieldPopupQuery, setFieldPopupQuery] = useState('');
   const [inputValue, setInputValue] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const allSelected = tables.length > 0 && selectedTables.size === tables.length;
-  const noneSelected = selectedTables.size === 0;
+  const uniqueFields = useMemo(
+    () => dedupeTableColumns(availableFields || []),
+    [availableFields]
+  );
 
-  // Extract committed tags from keyFilterValue
+  const primaryKeyField = useMemo(
+    () => detectPrimarySearchKey(uniqueFields, targetObject),
+    [uniqueFields, targetObject]
+  );
+
+  const selectedSet = useMemo(() => new Set(selectedFields), [selectedFields]);
+  const allFieldsSelected = uniqueFields.length > 0 && selectedSet.size >= uniqueFields.length && uniqueFields.every(f => selectedSet.has(f));
+
+  const filteredPopupFields = useMemo(() => {
+    const q = fieldPopupQuery.trim().toLowerCase();
+    if (!q) return uniqueFields;
+    return uniqueFields.filter(f => f.toLowerCase().includes(q));
+  }, [uniqueFields, fieldPopupQuery]);
+
   const committedTags = useMemo(() => {
     if (!keyFilterValue || !keyFilterValue.trim()) return [];
     return keyFilterValue.trim().split(/[\s,;]+/).filter(Boolean);
   }, [keyFilterValue]);
 
-  // Sync internal input when parent clears filter
   useEffect(() => {
     if (!keyFilterValue) {
       setInputValue('');
     }
   }, [keyFilterValue]);
 
-  const toggleTable = (tableName: string) => {
-    const next = new Set(selectedTables);
-    if (next.has(tableName)) {
-      next.delete(tableName);
+  const toggleField = (fieldName: string) => {
+    const next = new Set(selectedSet);
+    if (next.has(fieldName)) {
+      next.delete(fieldName);
     } else {
-      next.add(tableName);
+      next.add(fieldName);
     }
-    onSelectedTablesChange(next);
+    onSelectedFieldsChange(uniqueFields.filter(f => next.has(f)));
   };
 
-  const toggleAllTables = () => {
-    if (allSelected) {
-      onSelectedTablesChange(new Set());
+  const toggleAllFields = () => {
+    if (allFieldsSelected) {
+      onSelectedFieldsChange([]);
     } else {
-      onSelectedTablesChange(new Set(tables.map(t => t.table_name)));
+      onSelectedFieldsChange([...uniqueFields]);
     }
   };
 
-  // Add new tag(s)
+  const resetToKeyOnly = () => {
+    onSelectedFieldsChange(primaryKeyField ? [primaryKeyField] : []);
+  };
+
   const addTag = (textToAdd: string) => {
     const newItems = textToAdd
       .trim()
@@ -644,20 +844,17 @@ export function TableFilterToolbar({
     setInputValue('');
   };
 
-  // Remove a specific tag
   const removeTag = (tagToRemove: string) => {
     const next = committedTags.filter(t => t.toLowerCase() !== tagToRemove.toLowerCase());
     onKeyFilterChange(next.join(' '));
   };
 
-  // Clear all tags
   const clearAll = () => {
     setInputValue('');
     onKeyFilterChange('');
     if (inputRef.current) inputRef.current.focus();
   };
 
-  // Handle keyboard events in input
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' || e.key === ',') {
       e.preventDefault();
@@ -665,13 +862,11 @@ export function TableFilterToolbar({
         addTag(inputValue);
       }
     } else if (e.key === 'Backspace' && !inputValue && committedTags.length > 0) {
-      // Remove last tag when backspacing on empty input
       e.preventDefault();
       removeTag(committedTags[committedTags.length - 1]);
     }
   };
 
-  // Handle paste with multiple IDs
   const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
     const pasted = e.clipboardData.getData('text');
     if (pasted && /[\s,;\n]/.test(pasted.trim())) {
@@ -680,55 +875,341 @@ export function TableFilterToolbar({
     }
   };
 
-  // Color themes
   const colorTheme = {
     indigo: {
       activeBadge: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30',
-      activeBtn: 'bg-indigo-600 text-white border-indigo-600 shadow-indigo-600/20',
       focusBorder: 'focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20',
       tag: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30',
     },
     purple: {
       activeBadge: 'bg-purple-500/15 text-purple-600 dark:text-purple-400 border-purple-500/30',
-      activeBtn: 'bg-purple-600 text-white border-purple-600 shadow-purple-600/20',
       focusBorder: 'focus-within:border-purple-500 focus-within:ring-2 focus-within:ring-purple-500/20',
       tag: 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30',
     },
     violet: {
       activeBadge: 'bg-violet-500/15 text-violet-600 dark:text-violet-400 border-violet-500/30',
-      activeBtn: 'bg-violet-600 text-white border-violet-600 shadow-violet-600/20',
       focusBorder: 'focus-within:border-violet-500 focus-within:ring-2 focus-within:ring-violet-500/20',
       tag: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
     },
     teal: {
       activeBadge: 'bg-teal-500/15 text-teal-600 dark:text-teal-400 border-teal-500/30',
-      activeBtn: 'bg-teal-600 text-white border-teal-600 shadow-teal-600/20',
       focusBorder: 'focus-within:border-teal-500 focus-within:ring-2 focus-within:ring-teal-500/20',
       tag: 'bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/30',
     },
     cyan: {
       activeBadge: 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border-cyan-500/30',
-      activeBtn: 'bg-cyan-600 text-white border-cyan-600 shadow-cyan-600/20',
       focusBorder: 'focus-within:border-cyan-500 focus-within:ring-2 focus-within:ring-cyan-500/20',
       tag: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30',
     },
   }[accentColor] || {
     activeBadge: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30',
-    activeBtn: 'bg-indigo-600 text-white border-indigo-600 shadow-indigo-600/20',
     focusBorder: 'focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/20',
     tag: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30',
   };
 
+  const activeFieldSummary = useMemo(() => {
+    if (selectedFields.length === 0) return 'No fields selected';
+    if (allFieldsSelected && uniqueFields.length > 1) return `All ${uniqueFields.length} fields`;
+    if (selectedFields.length <= 2) return selectedFields.join(', ');
+    return `${selectedFields.slice(0, 2).join(', ')} +${selectedFields.length - 2}`;
+  }, [selectedFields, allFieldsSelected, uniqueFields.length]);
+
+  const placeholderText = selectedFields.length === 0
+    ? 'Select at least 1 field using Search Fields button →'
+    : committedTags.length === 0
+      ? selectedFields.length === 1
+        ? `Search ${selectedFields[0]} & press Enter…`
+        : `Search in ${activeFieldSummary} & press Enter…`
+      : `Add another value to filter (${committedTags.length} active)…`;
+
+  return (
+    <div className={`space-y-2 ${className}`}>
+      <div className="flex items-center gap-2 w-full">
+        {/* Search Input */}
+        <div className="relative flex-1 min-w-[210px]">
+          <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] pointer-events-none" />
+          <input
+            ref={inputRef}
+            type="text"
+            placeholder={placeholderText}
+            value={inputValue}
+            onChange={(e) => setInputValue(e.target.value)}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            className={`w-full pl-10 pr-24 py-2 rounded-xl text-[12.5px] font-medium bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-primary)] ${colorTheme.focusBorder} font-mono placeholder:font-sans placeholder:text-[11.5px] shadow-xs hover:border-indigo-400 transition-all`}
+          />
+
+          {inputValue.trim() ? (
+            <button
+              type="button"
+              onClick={() => addTag(inputValue)}
+              className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 text-white shadow-xs hover:bg-emerald-700 transition-colors cursor-pointer"
+              title="Search & add filter (or press Enter)"
+            >
+              <Plus className="w-3 h-3" />
+              <span>Search</span>
+            </button>
+          ) : committedTags.length > 0 ? (
+            <button
+              type="button"
+              onClick={clearAll}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-tertiary)] hover:text-red-500 cursor-pointer transition-colors"
+              title="Clear all search values"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          ) : null}
+        </div>
+
+        {/* Search Fields Selector Button & Popup */}
+        {uniqueFields.length > 0 && (
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setIsFieldPopupOpen(!isFieldPopupOpen)}
+              title="Choose which fields to search"
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-[11.5px] font-bold border transition-all cursor-pointer shadow-xs ${
+                selectedFields.length === 0
+                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300'
+                  : 'bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100 hover:border-indigo-500/60'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-500" />
+              <span className="hidden sm:inline">Search Fields</span>
+              <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-mono font-extrabold border ${
+                selectedFields.length === 0
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                  : colorTheme.activeBadge
+              }`}>
+                {selectedFields.length}/{uniqueFields.length}
+              </span>
+              {isFieldPopupOpen
+                ? <ChevronUp className="w-3.5 h-3.5 text-gray-500 dark:text-gray-400" />
+                : <ChevronDown className="w-3.5 h-3.5 text-gray-500 dark:text-gray-400" />
+              }
+            </button>
+
+            {isFieldPopupOpen && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setIsFieldPopupOpen(false)} />
+                <div className="absolute right-0 top-full mt-2 z-50 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl p-3 min-w-[290px] max-w-[350px] space-y-2">
+                  {/* Popup Header + Select All / Unselect All */}
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-gray-100 dark:border-gray-800">
+                    <span className="text-[10.5px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                      Search Fields ({selectedFields.length}/{uniqueFields.length})
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {primaryKeyField && !(selectedFields.length === 1 && selectedFields[0] === primaryKeyField) && (
+                        <button
+                          type="button"
+                          onClick={resetToKeyOnly}
+                          className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 cursor-pointer"
+                          title={`Reset to key field (${primaryKeyField})`}
+                        >
+                          Key Only
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={toggleAllFields}
+                        className="text-[10.5px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
+                      >
+                        <CheckCheck className="w-3.5 h-3.5" />
+                        <span>{allFieldsSelected ? 'Unselect All' : 'Select All'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Quick filter inside popup for wide tables */}
+                  {uniqueFields.length > 8 && (
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={fieldPopupQuery}
+                        onChange={(e) => setFieldPopupQuery(e.target.value)}
+                        placeholder="Filter field names…"
+                        className="w-full pl-8 pr-2.5 py-1.5 rounded-lg text-[11px] bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100 outline-none focus:border-indigo-500"
+                      />
+                    </div>
+                  )}
+
+                  {/* Field Checkbox Items */}
+                  <div className="max-h-[260px] overflow-y-auto space-y-1 pr-0.5">
+                    {filteredPopupFields.map((field) => {
+                      const checked = selectedSet.has(field);
+                      const isKey = field === primaryKeyField || isKeyColumn(field);
+                      return (
+                        <button
+                          key={field}
+                          type="button"
+                          onClick={() => toggleField(field)}
+                          className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[11px] transition-all cursor-pointer text-left ${
+                            checked
+                              ? 'bg-indigo-50 dark:bg-indigo-950/40 text-gray-900 dark:text-gray-100 border border-indigo-200 dark:border-indigo-800'
+                              : 'hover:bg-gray-50 dark:hover:bg-gray-800/60 text-gray-700 dark:text-gray-300 border border-transparent'
+                          }`}
+                        >
+                          <div className={`w-4 h-4 rounded-md flex items-center justify-center shrink-0 transition-all ${
+                            checked
+                              ? 'bg-indigo-600 text-white shadow-xs'
+                              : 'border-2 border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800'
+                          }`}>
+                            {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                          </div>
+                          <span className="flex-1 min-w-0 font-mono truncate" title={field}>
+                            {field}
+                          </span>
+                          {isKey && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[8.5px] font-bold bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 shrink-0">
+                              <Key className="w-2.5 h-2.5" />
+                              KEY
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                    {filteredPopupFields.length === 0 && (
+                      <div className="py-4 text-center text-[11px] text-gray-400">
+                        No fields match &ldquo;{fieldPopupQuery}&rdquo;
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Footer Efficiency Hint */}
+                  <div className="pt-1.5 border-t border-gray-100 dark:border-gray-800 text-[10px] text-gray-500 dark:text-gray-400 flex items-center justify-between">
+                    {selectedFields.length === 0 ? (
+                      <span className="text-amber-600 dark:text-amber-400 font-semibold flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 shrink-0" />
+                        Select at least 1 field to search
+                      </span>
+                    ) : selectedFields.length === 1 ? (
+                      <span>Scoped to <strong>{selectedFields[0]}</strong> only (fastest)</span>
+                    ) : (
+                      <span>Searching across {selectedFields.length} of {uniqueFields.length} fields</span>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Active Search Tags Bar */}
+      {committedTags.length > 0 && (
+        <div className="flex items-center gap-2 flex-wrap pt-2 border-t border-[var(--border)]/60 text-[11px]">
+          <span className="text-[10.5px] font-mono font-bold uppercase tracking-wider text-[var(--text-tertiary)] flex items-center gap-1">
+            <Key className="w-3.5 h-3.5 text-emerald-500" />
+            FILTERING IN [{activeFieldSummary}] ({committedTags.length} {committedTags.length === 1 ? 'value' : 'values'}):
+          </span>
+          {committedTags.map((token) => (
+            <span
+              key={token}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-mono font-bold border ${colorTheme.tag} shadow-xs animate-in fade-in zoom-in-95 duration-150`}
+            >
+              <span>{token}</span>
+              <button
+                type="button"
+                onClick={() => removeTag(token)}
+                className="hover:text-red-500 cursor-pointer ml-0.5"
+                title={`Remove ${token}`}
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          ))}
+          <button
+            type="button"
+            onClick={clearAll}
+            className="text-[10.5px] font-bold text-red-500 hover:underline cursor-pointer ml-auto"
+          >
+            Clear All
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ─── Multi-Table + Field-Scoped Search Toolbar Component ─── */
+export function TableFilterToolbar({
+  tables,
+  selectedTables,
+  onSelectedTablesChange,
+  keyFilterValue,
+  onKeyFilterChange,
+  keyColumns: _keyColumnsProp,
+  availableFields: availableFieldsProp,
+  selectedSearchFields: selectedSearchFieldsProp,
+  onSelectedSearchFieldsChange,
+  targetObject,
+  accentColor = 'indigo',
+}: TableFilterToolbarProps) {
+  const [isTableDropdownOpen, setIsTableDropdownOpen] = useState(false);
+
+  const allSelected = tables.length > 0 && selectedTables.size === tables.length;
+
+  const computedAvailableFields = useMemo(() => {
+    if (availableFieldsProp && availableFieldsProp.length > 0) {
+      return dedupeTableColumns(availableFieldsProp);
+    }
+    const activeTbls = selectedTables.size > 0
+      ? tables.filter(t => selectedTables.has(t.table_name))
+      : tables;
+    return dedupeTableColumns(activeTbls.flatMap(t => t.columns || []));
+  }, [availableFieldsProp, tables, selectedTables]);
+
+  const internalSearchState = useTableSearchFields(computedAvailableFields, targetObject);
+  const activeSearchFields = selectedSearchFieldsProp ?? internalSearchState.selectedSearchFields;
+  const handleSearchFieldsChange = onSelectedSearchFieldsChange ?? internalSearchState.setSelectedSearchFields;
+
+  const toggleTable = (tableName: string) => {
+    const next = new Set(selectedTables);
+    if (next.has(tableName)) {
+      next.delete(tableName);
+    } else {
+      next.add(tableName);
+    }
+    onSelectedTablesChange(next);
+  };
+
+  const toggleAllTables = () => {
+    if (allSelected) {
+      onSelectedTablesChange(new Set());
+    } else {
+      onSelectedTablesChange(new Set(tables.map(t => t.table_name)));
+    }
+  };
+
+  const colorTheme = {
+    indigo: {
+      activeBadge: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30',
+    },
+    purple: {
+      activeBadge: 'bg-purple-500/15 text-purple-600 dark:text-purple-400 border-purple-500/30',
+    },
+    violet: {
+      activeBadge: 'bg-violet-500/15 text-violet-600 dark:text-violet-400 border-violet-500/30',
+    },
+    teal: {
+      activeBadge: 'bg-teal-500/15 text-teal-600 dark:text-teal-400 border-teal-500/30',
+    },
+    cyan: {
+      activeBadge: 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border-cyan-500/30',
+    },
+  }[accentColor] || {
+    activeBadge: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30',
+  };
+
   return (
     <div className="rounded-2xl bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 p-3.5 shadow-sm space-y-2.5">
-      
-      {/* Main Controls Row */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        
+      <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
         {/* Left: Table Selector */}
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
           <div className="relative">
             <button
+              type="button"
               onClick={() => setIsTableDropdownOpen(!isTableDropdownOpen)}
               className="flex items-center gap-2 px-3 py-2 rounded-xl text-[11.5px] font-bold bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-gray-100 hover:border-indigo-500/60 transition-all cursor-pointer shadow-xs"
             >
@@ -743,18 +1224,16 @@ export function TableFilterToolbar({
               }
             </button>
 
-            {/* Table Dropdown Popover (Solid White Background, No Blur) */}
             {isTableDropdownOpen && (
               <>
                 <div className="fixed inset-0 z-40" onClick={() => setIsTableDropdownOpen(false)} />
                 <div className="absolute left-0 top-full mt-2 z-50 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl p-2.5 min-w-[300px] max-h-[380px] overflow-y-auto space-y-1">
-                  
-                  {/* Select / Deselect All Bar */}
                   <div className="flex items-center justify-between pb-2 mb-1 border-b border-gray-100 dark:border-gray-800 px-1">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
                       SAP Target Tables ({tables.length})
                     </span>
                     <button
+                      type="button"
                       onClick={toggleAllTables}
                       className="text-[10.5px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 cursor-pointer"
                     >
@@ -763,12 +1242,12 @@ export function TableFilterToolbar({
                     </button>
                   </div>
 
-                  {/* Table Checkbox Items */}
                   {tables.map(t => {
                     const checked = selectedTables.has(t.table_name);
                     return (
                       <button
                         key={t.table_name}
+                        type="button"
                         onClick={() => toggleTable(t.table_name)}
                         className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[11.5px] transition-all cursor-pointer text-left ${
                           checked
@@ -798,80 +1277,19 @@ export function TableFilterToolbar({
           </div>
         </div>
 
-        {/* Right: Multi-Row ID / Key Search Filter Box (Expanded & Enlarged) */}
-        <div className="flex items-center gap-2 flex-1 min-w-[280px] sm:min-w-[380px] lg:max-w-2xl justify-end">
-          <div className="relative flex-1 w-full">
-            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-[var(--text-tertiary)] pointer-events-none" />
-            <input
-              ref={inputRef}
-              type="text"
-              placeholder={committedTags.length === 0 ? "Type row ID and press Enter (e.g. 0001, 0002, C001)…" : `Type another ID + Enter (currently ${committedTags.length} active)…`}
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              onKeyDown={handleKeyDown}
-              onPaste={handlePaste}
-              className={`w-full pl-10 pr-20 py-2.5 rounded-xl text-[13px] font-medium bg-[var(--bg-secondary)] border border-[var(--border)] text-[var(--text-primary)] ${colorTheme.focusBorder} font-mono placeholder:font-sans placeholder:text-[12px] shadow-xs hover:border-indigo-400 transition-all`}
-            />
-
-            {/* Inline Add button when user types */}
-            {inputValue.trim() ? (
-              <button
-                type="button"
-                onClick={() => addTag(inputValue)}
-                className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-600 text-white shadow-xs hover:bg-emerald-700 transition-colors cursor-pointer"
-                title="Add ID Filter (or press Enter)"
-              >
-                <Plus className="w-3 h-3" />
-                <span>Add</span>
-              </button>
-            ) : committedTags.length > 0 ? (
-              <button
-                type="button"
-                onClick={clearAll}
-                className="absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-tertiary)] hover:text-red-500 cursor-pointer transition-colors"
-                title="Clear all filters"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            ) : null}
-          </div>
+        {/* Right: Field-Scoped Key/Value Search + Fields Popup */}
+        <div className="flex-1 min-w-[280px] lg:max-w-3xl">
+          <FieldSearchControls
+            availableFields={computedAvailableFields}
+            selectedFields={activeSearchFields}
+            onSelectedFieldsChange={handleSearchFieldsChange}
+            keyFilterValue={keyFilterValue}
+            onKeyFilterChange={onKeyFilterChange}
+            targetObject={targetObject}
+            accentColor={accentColor}
+          />
         </div>
-
       </div>
-
-      {/* Row ID Status & Active Filter Badges Bar (Shown Below Search Box) */}
-      {committedTags.length > 0 && (
-        <div className="flex items-center gap-2 flex-wrap pt-2 border-t border-[var(--border)]/60 text-[11px]">
-          <span className="text-[10.5px] font-mono font-bold uppercase tracking-wider text-[var(--text-tertiary)] flex items-center gap-1">
-            <Hash className="w-3.5 h-3.5 text-emerald-500" />
-            FILTERING ROWS ({committedTags.length} {committedTags.length === 1 ? 'ID' : 'IDs'}):
-          </span>
-          {committedTags.map((token) => (
-            <span
-              key={token}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md text-[11px] font-mono font-bold border ${colorTheme.tag} shadow-xs animate-in fade-in zoom-in-95 duration-150`}
-            >
-              <span>{token}</span>
-              <button
-                type="button"
-                onClick={() => removeTag(token)}
-                className="hover:text-red-500 cursor-pointer ml-0.5"
-                title={`Remove ${token}`}
-              >
-                <X className="w-3 h-3" />
-              </button>
-            </span>
-          ))}
-          <button
-            type="button"
-            onClick={clearAll}
-            className="text-[10.5px] font-bold text-red-500 hover:underline cursor-pointer ml-auto"
-          >
-            Clear All
-          </button>
-        </div>
-      )}
-
     </div>
   );
 }

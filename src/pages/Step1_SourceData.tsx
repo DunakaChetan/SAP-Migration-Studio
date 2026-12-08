@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { useMigration, type SourceInstance } from '@/store/migration-store';
@@ -19,6 +19,13 @@ import {
 } from 'lucide-react';
 import { saveStagedFilesToDB, loadStagedFilesFromDB, removeStagedFileFromDB, clearAllStagedFilesFromDB } from '@/lib/file-storage';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
+import {
+  FieldSearchControls,
+  useTableSearchFields,
+  filterRowsByKey,
+  detectKeyColumns,
+  dedupeTableColumns,
+} from '@/components/shared/TableFilterToolbar';
 
 const SOURCES_CATALOG = [
   { key: 'SAP_ECC', icon: <Database className="w-4 h-4 text-blue-500" />, name: 'SAP ECC 6.0', sub: 'Classic SAP — OData / RFC' },
@@ -36,6 +43,7 @@ export function Step1SourceData() {
   const { toast } = useToast();
   const { showLoad, hideLoad } = useLoading();
   const [sourceDataPage, setSourceDataPage] = useState(1);
+  const [sourceKeyFilter, setSourceKeyFilter] = useState('');
 
   // Project Management State
   const [projects, setProjects] = useState<any[]>([]);
@@ -1032,6 +1040,17 @@ export function Step1SourceData() {
 
   const activeSourceInBasket = selectedSources.find(s => s.type === activeCatalogKey);
 
+  const sourceCols = useMemo(() => dedupeTableColumns(state.headers || []), [state.headers]);
+  const sourceKeyCols = useMemo(() => detectKeyColumns(sourceCols), [sourceCols]);
+  const {
+    selectedSearchFields: sourceSearchFields,
+    setSelectedSearchFields: setSourceSearchFields,
+  } = useTableSearchFields(sourceCols, state.obj);
+  const filteredRawRows = useMemo(
+    () => filterRowsByKey(state.rawData || [], sourceKeyFilter, sourceSearchFields),
+    [state.rawData, sourceKeyFilter, sourceSearchFields]
+  );
+
   const { rows: paginatedRawRows, totalRows: rawTotalCount } = useServerPaginatedRows({
     enabled: Boolean(state.projectId && (state.totalCounts?.raw || 0) > (state.rawData?.length || 0)),
     endpoint: '/api/sap/extract/rows',
@@ -1041,7 +1060,9 @@ export function Step1SourceData() {
     stage: 'source',
     page: sourceDataPage,
     pageSize: 15,
-    fallbackRows: state.rawData || [],
+    keyFilter: sourceKeyFilter,
+    keyColumns: sourceSearchFields,
+    fallbackRows: filteredRawRows,
     serverTotalCount: state.totalCounts?.raw || (state.rawData?.length || 0),
   });
 
@@ -2184,8 +2205,10 @@ export function Step1SourceData() {
                         targetObject: state.obj || 'CUSTOMER',
                         mockCycle: state.activeMock || 'mock-0',
                         stage: 'source',
+                        keyFilter: sourceKeyFilter,
+                        keyColumns: sourceSearchFields,
                         filename: 'raw_source_data.csv',
-                        fallbackRows: state.rawData,
+                        fallbackRows: filteredRawRows,
                       });
                     }}
                   >
@@ -2194,12 +2217,30 @@ export function Step1SourceData() {
                 </div>
               </CardHeader>
               <CardBody className="p-0 overflow-hidden">
-                <DataTable rows={paginatedRawRows} cols={state.headers} />
+                <div className="p-3 border-b border-[var(--border)] bg-[var(--bg-tertiary)]/30">
+                  <FieldSearchControls
+                    availableFields={sourceCols}
+                    selectedFields={sourceSearchFields}
+                    onSelectedFieldsChange={(fields) => {
+                      setSourceSearchFields(fields);
+                      setSourceDataPage(1);
+                    }}
+                    keyFilterValue={sourceKeyFilter}
+                    onKeyFilterChange={(val) => {
+                      setSourceKeyFilter(val);
+                      setSourceDataPage(1);
+                    }}
+                    targetObject={state.obj}
+                    accentColor="indigo"
+                  />
+                </div>
+                <DataTable rows={paginatedRawRows} cols={sourceCols} keyCols={sourceKeyCols} />
                 <TablePaginationFooter
                   currentPage={sourceDataPage}
                   totalRows={rawTotalCount}
                   pageSize={15}
                   onPageChange={setSourceDataPage}
+                  isFiltered={!!sourceKeyFilter}
                   accentColor="indigo"
                 />
               </CardBody>

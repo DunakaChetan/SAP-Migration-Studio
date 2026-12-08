@@ -8,6 +8,7 @@ import { OBJS } from '@/data/sap-schemas';
 import { dl } from '@/lib/utils';
 import { downloadServerCsv, useServerPaginatedRows } from '@/utils/serverRows';
 import { PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button, Badge, StatBox, StatsGrid, EmptyState, RuleImpactBarChart, type RuleImpactGroup, type RuleChangeDetail } from '@/components/shared';
+import { FieldSearchControls, useTableSearchFields } from '@/components/shared/TableFilterToolbar';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 import { ArrowLeft, ArrowRight, Search, Download, Upload, ListChecks, Save, Database, Sparkles, Plus, Trash2, Zap, FileText, Pencil, Check, X, ChevronDown, ChevronUp } from 'lucide-react';
 
@@ -81,6 +82,8 @@ function buildValidationRuleGroups(
 
 type Source = 'harmonized' | 'upload';
 
+const VALIDATION_SEARCH_FIELDS = ['Primary Key', 'Field', 'Rule', 'Message', 'Status'];
+
 export function Step5Validate() {
   const { state, dispatch } = useMigration();
   const navigate = useNavigate();
@@ -97,6 +100,44 @@ export function Step5Validate() {
   const [openActiveRulesAccordion, setOpenActiveRulesAccordion] = useState(false);
   const [openResultsAccordion, setOpenResultsAccordion] = useState(false);
   const [resultsPage, setResultsPage] = useState(1);
+  const [valKeyFilter, setValKeyFilter] = useState('');
+  const {
+    selectedSearchFields: valSearchFields,
+    setSelectedSearchFields: setValSearchFields,
+  } = useTableSearchFields(VALIDATION_SEARCH_FIELDS, state.obj);
+
+  const filteredLocalValidated = React.useMemo(() => {
+    const raw = valKeyFilter.trim().toLowerCase();
+    if (!raw) return state.validated;
+    if (valSearchFields.length === 0) return [];
+    const tokens = raw.split(/[\s,;]+/).filter(Boolean);
+    if (tokens.length === 0) return state.validated;
+
+    const colSet = new Set(valSearchFields.map((f) => f.toLowerCase()));
+    const checkPk = colSet.has('primary key');
+    const checkField = colSet.has('field');
+    const checkRule = colSet.has('rule');
+    const checkMsg = colSet.has('message');
+    const checkStatus = colSet.has('status');
+
+    return (state.validated || []).filter((v: any) => {
+      const cands: string[] = [];
+      if (checkPk) {
+        cands.push(String(v.primary_key || getPrimaryKeyValue(v.row || {}, state.obj)).toLowerCase());
+      }
+      if (checkStatus) {
+        cands.push(String(v.st || '').toLowerCase());
+      }
+      if (checkField || checkRule || checkMsg) {
+        [...(v.errs || []), ...(v.warns || [])].forEach((iss: any) => {
+          if (checkField) cands.push(String(iss.f || '').toLowerCase());
+          if (checkRule) cands.push(String(iss.rule || '').toLowerCase());
+          if (checkMsg) cands.push(String(iss.m || '').toLowerCase());
+        });
+      }
+      return cands.some((c) => c && tokens.some((tok) => c.includes(tok)));
+    });
+  }, [state.validated, valKeyFilter, valSearchFields, state.obj]);
 
   const totalValidatedRows = Math.max(
     state.validated.length,
@@ -110,8 +151,10 @@ export function Step5Validate() {
     mockCycle: state.activeMock || 'mock-0',
     page: resultsPage,
     pageSize: 15,
-    fallbackRows: state.validated,
-    serverTotalCount: totalValidatedRows,
+    keyFilter: valKeyFilter,
+    keyColumns: valSearchFields,
+    fallbackRows: filteredLocalValidated,
+    serverTotalCount: valKeyFilter ? filteredLocalValidated.length : totalValidatedRows,
   });
 
   // Dynamic Rules State
@@ -1216,6 +1259,8 @@ export function Step5Validate() {
                         projectId: state.projectId,
                         targetObject: state.obj,
                         mockCycle: state.activeMock || 'mock-0',
+                        keyFilter: valKeyFilter,
+                        keyColumns: valSearchFields,
                         filename: 'errors.csv',
                       });
                     } else {
@@ -1301,7 +1346,29 @@ export function Step5Validate() {
             <CardBody className={has ? 'p-0 overflow-hidden' : undefined}>
               {has ? (
                   <>
+                    <div className="p-4 border-b border-[var(--border)] bg-[var(--bg-tertiary)]/20">
+                      <FieldSearchControls
+                        availableFields={VALIDATION_SEARCH_FIELDS}
+                        selectedFields={valSearchFields}
+                        onSelectedFieldsChange={(fields) => {
+                          setValSearchFields(fields);
+                          setResultsPage(1);
+                        }}
+                        keyFilterValue={valKeyFilter}
+                        onKeyFilterChange={(val) => {
+                          setValKeyFilter(val);
+                          setResultsPage(1);
+                        }}
+                        targetObject={state.obj}
+                        accentColor="violet"
+                      />
+                    </div>
                     <div className="p-4 space-y-1.5">
+                      {paginatedValidated.length === 0 && (
+                        <div className="py-6 text-center text-xs text-[var(--text-tertiary)] font-mono">
+                          No validation records match your search criteria.
+                        </div>
+                      )}
                       {paginatedValidated.map((v: any, i: number) => {
                         const keyDisplay = v.primary_key || getPrimaryKeyValue(v.row || {}, state.obj);
                         return (
@@ -1333,6 +1400,7 @@ export function Step5Validate() {
                       totalRows={paginatedValidatedTotal}
                       pageSize={15}
                       onPageChange={setResultsPage}
+                      isFiltered={!!valKeyFilter}
                       accentColor="violet"
                     />
                   </>
