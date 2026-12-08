@@ -16,6 +16,7 @@ from services.supabase_client import supabase_service
 from services.dataset_store import (
     cache_stage_dataset,
     deduplicate_dataset_columns,
+    filter_rows_by_key,
     load_stage_dataset,
     paginate_rows,
     parse_csv_param,
@@ -847,6 +848,185 @@ def get_extract_rows_page(
         return {"status": "success", **paged}
     except Exception as e:
         logger.error(f"Failed to paginate extraction rows: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+_INSPECTOR_FIELD_MAP = {
+    "record key": "key_value",
+    "record_key": "key_value",
+    "key_value": "key_value",
+    "key": "key_value",
+    "key field": "key_field",
+    "key_field": "key_field",
+    "offending value": "value",
+    "offending_value": "value",
+    "value": "value",
+    "defect reason": "issue",
+    "defect_reason": "issue",
+    "issue": "issue",
+    "issue type": "issue_type",
+    "issue_type": "issue_type",
+    "severity": "severity",
+}
+
+
+def _load_and_filter_field_failures(
+    project_id: str,
+    target_object: Optional[str],
+    mock_cycle: str,
+    source_id: str,
+    field: str,
+    is_mandatory: bool,
+    severity: str,
+    key_filter: str,
+    key_columns: Optional[str],
+):
+    client = supabase_service.get_client()
+    bundle = load_stage_dataset(
+        client,
+        stage="extract",
+        project_id=project_id,
+        target_object=target_object,
+        mock_cycle=mock_cycle or "mock-0",
+        prefer_cache=True,
+        extra=source_id,
+    )
+    rows = bundle.get("rows", [])
+    if not rows:
+        bundle = load_stage_dataset(
+            client,
+            stage="source",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+            extra=source_id,
+        )
+        rows = bundle.get("rows", [])
+
+    agent = ExtractAgent()
+    all_failures = agent.inspect_field_failures(
+        rows=rows,
+        field=field,
+        target_object=target_object or "CUSTOMER",
+        is_mandatory=is_mandatory,
+    )
+    critical_count = sum(1 for f in all_failures if f.get("severity") == "CRITICAL")
+    warning_count = sum(1 for f in all_failures if f.get("severity") == "WARNING")
+
+    sev = (severity or "all").strip().lower()
+    if sev == "critical":
+        sev_filtered = [f for f in all_failures if f.get("severity") == "CRITICAL"]
+    elif sev == "warning":
+        sev_filtered = [f for f in all_failures if f.get("severity") == "WARNING"]
+    else:
+        sev_filtered = all_failures
+
+    parsed_cols = parse_csv_param(key_columns)
+    if parsed_cols == ["__NONE__"]:
+        mapped_cols = ["__NONE__"]
+    elif parsed_cols:
+        mapped_cols = [_INSPECTOR_FIELD_MAP.get(c.strip().lower(), c.strip()) for c in parsed_cols]
+    else:
+        mapped_cols = ["key_value"]
+
+    matched = filter_rows_by_key(sev_filtered, key_filter=key_filter, key_columns=mapped_cols)
+    return matched, len(rows), len(all_failures), critical_count, warning_count
+
+
+@router.get("/field-failures")
+def get_extract_field_failures(
+    project_id: str,
+    field: str,
+    target_object: Optional[str] = None,
+    mock_cycle: Optional[str] = "mock-0",
+    source_id: str = "",
+    is_mandatory: bool = False,
+    severity: str = "all",
+    page: int = 1,
+    page_size: int = 15,
+    key_filter: str = "",
+    key_columns: Optional[str] = None,
+):
+    try:
+        matched, total_dataset_rows, all_defects_count, crit_cnt, warn_cnt = _load_and_filter_field_failures(
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            source_id=source_id,
+            field=field,
+            is_mandatory=is_mandatory,
+            severity=severity,
+            key_filter=key_filter,
+            key_columns=key_columns,
+        )
+        total_rows = len(matched)
+        safe_size = max(1, min(int(page_size or 15), 200))
+        total_pages = max(1, (total_rows + safe_size - 1) // safe_size)
+        safe_page = max(1, min(int(page or 1), total_pages))
+        start = (safe_page - 1) * safe_size
+        return {
+            "status": "success",
+            "rows": matched[start:start + safe_size],
+            "total_rows": total_rows,
+            "all_defects_count": all_defects_count,
+            "critical_count": crit_cnt,
+            "warning_count": warn_cnt,
+            "dataset_total_rows": total_dataset_rows,
+            "page": safe_page,
+            "page_size": safe_size,
+            "total_pages": total_pages,
+        }
+    except Exception as e:
+        logger.exception("Failed to inspect field failures")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/export-field-failures-csv")
+def export_extract_field_failures_csv(
+    project_id: str,
+    field: str,
+    target_object: Optional[str] = None,
+    mock_cycle: Optional[str] = "mock-0",
+    source_id: str = "",
+    is_mandatory: bool = False,
+    severity: str = "all",
+    key_filter: str = "",
+    key_columns: Optional[str] = None,
+    filename: str = "field_failures.csv",
+):
+    try:
+        matched, _, _, _, _ = _load_and_filter_field_failures(
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            source_id=source_id,
+            field=field,
+            is_mandatory=is_mandatory,
+            severity=severity,
+            key_filter=key_filter,
+            key_columns=key_columns,
+        )
+        export_rows = [
+            {
+                "Key Field Name": f.get("key_field") or "Key",
+                "Record Key Value": f.get("key_value") or "",
+                "Defective Field Name": f.get("field") or field,
+                "Offending Data Value": "(empty)" if not f.get("value") else f.get("value"),
+                "Issue Type": f.get("issue_type") or "ANOMALY",
+                "Issue Description": f.get("issue") or "",
+                "Severity": f.get("severity") or "",
+                "Recommended Remediation": f.get("remediation") or "",
+            }
+            for f in matched
+        ]
+        if not export_rows:
+            raise HTTPException(status_code=404, detail="No failing records match the selected filters.")
+        return stream_csv_response(export_rows, filename=filename)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Failed to export field failures CSV")
         raise HTTPException(status_code=500, detail=str(e))
 
 

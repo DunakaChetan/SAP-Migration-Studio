@@ -122,6 +122,175 @@ class ExtractAgent:
 
         return harmonized_results
 
+    @staticmethod
+    def _is_numeric_text(s: str) -> bool:
+        return s.replace('.', '', 1).isdigit() or (s.startswith('-') and len(s) > 1 and s[1:].replace('.', '', 1).isdigit())
+
+    def _resolve_identifier_for_row(self, row_dict: dict, primary_key_cols: list, target_object: str) -> tuple:
+        found_pairs = []
+        for pk_col in primary_key_cols:
+            pk_str = str(pk_col)
+            pk_short = pk_str.split(".")[-1]
+            matched = False
+            for k in [pk_str, pk_short]:
+                if k in row_dict:
+                    val_str = str(row_dict[k]).strip()
+                    if val_str and val_str.lower() not in ['nan', 'none', 'null', '<null / empty>', '']:
+                        found_pairs.append((str(k), val_str))
+                        matched = True
+                        break
+            if not matched:
+                for k, v in row_dict.items():
+                    ks = str(k)
+                    if ks.startswith("_"):
+                        continue
+                    if ks.lower() == pk_str.lower() or ks.lower() == pk_short.lower() or ks.lower().endswith("." + pk_short.lower()):
+                        val_str = str(v).strip()
+                        if val_str and val_str.lower() not in ['nan', 'none', 'null', '<null / empty>', '']:
+                            found_pairs.append((ks, val_str))
+                            break
+
+        if found_pairs:
+            if len(found_pairs) == 1:
+                return found_pairs[0][0], found_pairs[0][1]
+            return " + ".join([p[0] for p in found_pairs]), " · ".join([p[1] for p in found_pairs])
+
+        pk_f, pk_v = extract_row_primary_key(row_dict, target_object)
+        if pk_f and pk_v:
+            return pk_f, pk_v
+
+        for k, v in row_dict.items():
+            ks = str(k)
+            if ks.startswith("_"):
+                continue
+            val_str = str(v).strip()
+            if val_str and val_str.lower() not in ['nan', 'none', 'null', '<null / empty>', '']:
+                return ks, (val_str[:30] + "…" if len(val_str) > 30 else val_str)
+
+        return "Unkeyed", "(Blank Record)"
+
+    def _collect_field_failures(
+        self,
+        series: pd.Series,
+        col: str,
+        harmonized_clean: list,
+        df: pd.DataFrame,
+        target_object: str,
+        primary_key_cols: list,
+        is_mandatory: bool,
+        null_pct: float,
+        is_mixed_type: bool,
+        minority_is_numeric: bool,
+        sample_limit: int = None,
+    ) -> tuple:
+        failing_records = []
+        failing_records_total = 0
+
+        for idx, raw_val in enumerate(series):
+            val_str = "" if pd.isna(raw_val) else str(raw_val)
+            val_clean = val_str.strip()
+
+            issue_payload = None
+            if val_clean == "":
+                if is_mandatory:
+                    issue_payload = ("", f"Missing Mandatory Field [{col}] (Required in S/4HANA)", "MISSING_MANDATORY", "CRITICAL", "Provide default value or enrich source record")
+                elif null_pct > 50:
+                    issue_payload = ("", f"High Null Rate on [{col}] ({null_pct}% missing values in extract)", "NULL_RATE", "CRITICAL", "Verify mapping or populate missing source values")
+            elif val_str != val_clean:
+                issue_payload = (f"'{val_str}'", f"Untrimmed whitespace on [{col}] (Contains leading/trailing space)", "WHITESPACE", "WARNING", "Auto-corrected via TRIM transform in Harmonize step")
+            elif len(val_str) > 40:
+                issue_payload = (val_str[:120], f"Length exceeded on [{col}] ({len(val_str)} chars > 40 max allowed)", "LENGTH_OVERFLOW", "WARNING", "Review field mapping or apply substring truncation")
+            elif is_mixed_type and (self._is_numeric_text(val_clean) == minority_is_numeric):
+                detected_kind = "numeric value in text column" if minority_is_numeric else "non-numeric text in numeric column"
+                issue_payload = (val_str[:120], f"Mixed Data Type on [{col}] ({detected_kind})", "MIXED_TYPE", "WARNING", "Standardize format or verify type conversion")
+
+            if issue_payload is not None:
+                failing_records_total += 1
+                if sample_limit is None or len(failing_records) < sample_limit:
+                    row_dict = harmonized_clean[idx] if idx < len(harmonized_clean) and isinstance(harmonized_clean[idx], dict) else df.iloc[idx].to_dict()
+                    key_field_name, key_field_val = self._resolve_identifier_for_row(row_dict, primary_key_cols, target_object)
+                    row_rec_id = f"{key_field_name}: {key_field_val}" if key_field_name != "Unkeyed" else key_field_val
+                    rec_val, rec_issue, rec_type, rec_sev, rec_rem = issue_payload
+                    failing_records.append({
+                        "row_index": idx + 1,
+                        "key_field": key_field_name,
+                        "key_value": key_field_val,
+                        "record_id": row_rec_id,
+                        "field": col,
+                        "value": rec_val,
+                        "issue": rec_issue,
+                        "issue_type": rec_type,
+                        "severity": rec_sev,
+                        "remediation": rec_rem
+                    })
+
+        return failing_records, failing_records_total
+
+    def inspect_field_failures(
+        self,
+        rows: list,
+        field: str,
+        target_object: str,
+        is_mandatory: bool = False,
+        mappings: list = None,
+    ) -> list:
+        """Collect all defective/anomalous records for a single field across the full dataset."""
+        if not rows or not field:
+            return []
+
+        harmonized_clean, _ = deduplicate_dataset_columns(rows)
+        df = pd.DataFrame(harmonized_clean)
+        if df.empty or field not in df.columns:
+            # Try case-insensitive or short-name match
+            target_col = None
+            field_low = field.lower()
+            field_short = field_low.split(".")[-1]
+            for c in df.columns:
+                cs = str(c).lower()
+                if cs == field_low or cs.split(".")[-1] == field_short:
+                    target_col = c
+                    break
+            if not target_col:
+                return []
+        else:
+            target_col = field
+
+        primary_key_cols = []
+        for m in (mappings or []):
+            sap_val = str(m.get("sap", "")).upper().split(".")[-1]
+            if sap_val in ["KUNNR", "LIFNR", "MATNR", "PARTNER", "BPEXT"] or m.get("key") or m.get("is_key"):
+                src_col = m.get("src")
+                if src_col and src_col not in primary_key_cols:
+                    primary_key_cols.append(src_col)
+
+        series = df[target_col]
+        clean_series = series.replace(r'^\s*$', pd.NA, regex=True)
+        total_rows = len(df)
+        null_count = int(clean_series.isna().sum())
+        null_pct = round((null_count / total_rows) * 100, 1) if total_rows > 0 else 0.0
+
+        non_empty_trimmed = clean_series.dropna().astype(str).str.strip()
+        is_num = non_empty_trimmed.apply(self._is_numeric_text) if not non_empty_trimmed.empty else pd.Series(dtype=bool)
+        num_rows = int(is_num.sum()) if not non_empty_trimmed.empty else 0
+        non_num_rows = len(non_empty_trimmed) - num_rows
+        is_mixed_type = bool(num_rows > 0 and non_num_rows > 0)
+        minority_is_numeric = bool(is_mixed_type and num_rows < non_num_rows)
+
+        records, _ = self._collect_field_failures(
+            series=series,
+            col=str(target_col),
+            harmonized_clean=harmonized_clean,
+            df=df,
+            target_object=target_object,
+            primary_key_cols=primary_key_cols,
+            is_mandatory=is_mandatory,
+            null_pct=null_pct,
+            is_mixed_type=is_mixed_type,
+            minority_is_numeric=minority_is_numeric,
+            sample_limit=None,
+        )
+        return records
+
     def generate_eda_quality_report(self, harmonized_results, target_object, mappings=None):
         if not harmonized_results:
             return {
@@ -334,51 +503,20 @@ class ExtractAgent:
             if is_constant:
                 anomaly_badges.append("Constant")
 
-            # Collect capped sample of failing records per field to avoid multi-MB payloads
-            failing_records = []
-            failing_records_total = 0
-            MAX_FAILING_SAMPLE = 100
-
-            def _is_num_val(s: str) -> bool:
-                return s.replace('.', '', 1).isdigit() or (s.startswith('-') and len(s) > 1 and s[1:].replace('.', '', 1).isdigit())
-
-            for idx, raw_val in enumerate(series):
-                val_str = "" if pd.isna(raw_val) else str(raw_val)
-                val_clean = val_str.strip()
-
-                issue_payload = None
-                if val_clean == "":
-                    if is_mandatory:
-                        issue_payload = ("", f"Missing Mandatory Field [{col}] (Required in S/4HANA)", "MISSING_MANDATORY", "CRITICAL", "Provide default value or enrich source record")
-                    elif null_pct > 50:
-                        issue_payload = ("", f"High Null Rate on [{col}] ({null_pct}% missing values in extract)", "NULL_RATE", "CRITICAL", "Verify mapping or populate missing source values")
-                elif val_str != val_clean:
-                    issue_payload = (f"'{val_str}'", f"Untrimmed whitespace on [{col}] (Contains leading/trailing space)", "WHITESPACE", "WARNING", "Auto-corrected via TRIM transform in Harmonize step")
-                elif len(val_str) > 40:
-                    issue_payload = (val_str[:120], f"Length exceeded on [{col}] ({len(val_str)} chars > 40 max allowed)", "LENGTH_OVERFLOW", "WARNING", "Review field mapping or apply substring truncation")
-                elif is_mixed_type and (_is_num_val(val_clean) == minority_is_numeric):
-                    detected_kind = "numeric value in text column" if minority_is_numeric else "non-numeric text in numeric column"
-                    issue_payload = (val_str[:120], f"Mixed Data Type on [{col}] ({detected_kind})", "MIXED_TYPE", "WARNING", "Standardize format or verify type conversion")
-
-                if issue_payload is not None:
-                    failing_records_total += 1
-                    if len(failing_records) < MAX_FAILING_SAMPLE:
-                        row_dict = harmonized_clean[idx] if idx < len(harmonized_clean) and isinstance(harmonized_clean[idx], dict) else df.iloc[idx].to_dict()
-                        key_field_name, key_field_val = get_row_identifier(row_dict)
-                        row_rec_id = f"{key_field_name}: {key_field_val}" if key_field_name != "Unkeyed" else key_field_val
-                        rec_val, rec_issue, rec_type, rec_sev, rec_rem = issue_payload
-                        failing_records.append({
-                            "row_index": idx + 1,
-                            "key_field": key_field_name,
-                            "key_value": key_field_val,
-                            "record_id": row_rec_id,
-                            "field": col,
-                            "value": rec_val,
-                            "issue": rec_issue,
-                            "issue_type": rec_type,
-                            "severity": rec_sev,
-                            "remediation": rec_rem
-                        })
+            # Collect capped sample of failing records per field via shared helper
+            failing_records, failing_records_total = self._collect_field_failures(
+                series=series,
+                col=str(col),
+                harmonized_clean=harmonized_clean,
+                df=df,
+                target_object=target_object,
+                primary_key_cols=primary_key_cols,
+                is_mandatory=is_mandatory,
+                null_pct=null_pct,
+                is_mixed_type=is_mixed_type,
+                minority_is_numeric=minority_is_numeric,
+                sample_limit=100,
+            )
 
             eda_stats.append({
                 "field": col,

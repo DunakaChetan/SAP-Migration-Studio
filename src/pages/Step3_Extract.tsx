@@ -24,6 +24,9 @@ import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter
 import { OBJS } from '@/data/sap-schemas';
 import { SAMPLE } from '@/data/sample-data';
 
+const EDA_PAGE_SIZE = 10;
+const INSPECTOR_PAGE_SIZE = 15;
+
 // Helper to group columns into standard SAP structure tables (General, Address, Company, Sales, Purchasing, Financial)
 function groupRowsBySAPStructure(rows: Record<string, any>[], sapObject: string, mappings: any[] = []): TableInfo[] {
   if (!rows || rows.length === 0) return [];
@@ -119,10 +122,21 @@ export function Step3Extract() {
   const [activeTab, setActiveTab] = useState<'table' | 'barcol' | 'radar'>('table');
   const [edaSearch, setEdaSearch] = useState('');
   const [edaSort, setEdaSort] = useState<'default' | 'null_desc' | 'anomalies_desc' | 'name'>('default');
+  const [edaPage, setEdaPage] = useState(1);
   const [showAllRisks, setShowAllRisks] = useState(false);
   const [showAllActions, setShowAllActions] = useState(false);
   const [inspectingField, setInspectingField] = useState<any | null>(null);
   const [inspectorFilter, setInspectorFilter] = useState<'all' | 'critical' | 'warning'>('all');
+  const [inspectorPage, setInspectorPage] = useState(1);
+  const [inspectorServerData, setInspectorServerData] = useState<{
+    rows: any[];
+    total_rows: number;
+    all_defects_count: number;
+    critical_count: number;
+    warning_count: number;
+    dataset_total_rows: number;
+  } | null>(null);
+  const [inspectorLoading, setInspectorLoading] = useState(false);
   const [openPreviewAccordion, setOpenPreviewAccordion] = useState(true);
 
   // Table filter & pagination state
@@ -756,6 +770,95 @@ export function Step3Extract() {
     }
     return list;
   }, [edaStats, edaSearch, edaSort]);
+
+  useEffect(() => {
+    setEdaPage(1);
+  }, [edaSearch, edaSort, selectedSourceTab]);
+
+  const pagedEdaStats = useMemo(() => {
+    const totalPages = Math.max(1, Math.ceil(displayEdaStats.length / EDA_PAGE_SIZE));
+    const safePage = Math.min(Math.max(1, edaPage), totalPages);
+    const start = (safePage - 1) * EDA_PAGE_SIZE;
+    return displayEdaStats.slice(start, start + EDA_PAGE_SIZE);
+  }, [displayEdaStats, edaPage]);
+
+  // Reset inspector state cleanly when switching inspected field
+  useEffect(() => {
+    setInspectorPage(1);
+    setInspectorFilter('all');
+    setInspectorServerData(null);
+  }, [inspectingField?.field]);
+
+  // Reset inspector page when severity filter changes
+  useEffect(() => {
+    setInspectorPage(1);
+  }, [inspectorFilter]);
+
+  // Fetch full-dataset paginated failures from backend when projectId exists
+  useEffect(() => {
+    if (!inspectingField?.field || !state.projectId) {
+      setInspectorServerData(null);
+      setInspectorLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setInspectorLoading(true);
+
+    const qs = new URLSearchParams();
+    qs.set('project_id', state.projectId);
+    qs.set('field', String(inspectingField.field));
+    if (state.obj) qs.set('target_object', state.obj);
+    qs.set('mock_cycle', state.activeMock || 'mock-0');
+    if (activeSourceObj?.id) qs.set('source_id', activeSourceObj.id);
+    qs.set('is_mandatory', String(Boolean(inspectingField.is_mandatory)));
+    qs.set('severity', inspectorFilter);
+    qs.set('page', String(inspectorPage));
+    qs.set('page_size', String(INSPECTOR_PAGE_SIZE));
+
+    const base = import.meta.env.VITE_BACKEND_URL || '';
+    fetch(`${base}/api/sap/extract/field-failures?${qs.toString()}`, {
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        if (data && (data.status === 'ok' || data.status === 'success')) {
+          setInspectorServerData({
+            rows: data.rows || [],
+            total_rows: Number(data.total_rows ?? 0),
+            all_defects_count: Number(data.all_defects_count ?? 0),
+            critical_count: Number(data.critical_count ?? 0),
+            warning_count: Number(data.warning_count ?? 0),
+            dataset_total_rows: Number(data.dataset_total_rows ?? 0),
+          });
+        } else {
+          setInspectorServerData(null);
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          console.error('Failed to fetch field failures:', err);
+          setInspectorServerData(null);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setInspectorLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [
+    inspectingField?.field,
+    inspectingField?.is_mandatory,
+    state.projectId,
+    state.obj,
+    state.activeMock,
+    activeSourceObj?.id,
+    inspectorFilter,
+    inspectorPage,
+  ]);
 
   // Dynamically determine key fields from Database Schema and Mappings (No hardcoding)
   const isKeyField = useCallback((fieldName: string) => {
@@ -1612,26 +1715,29 @@ export function Step3Extract() {
                                 <option value="anomalies_desc">Highest Anomalies</option>
                                 <option value="name">Alphabetical (A-Z)</option>
                               </select>
-                              <span className="text-[10.5px] text-[var(--text-tertiary)] font-mono ml-2">
-                                Showing {displayEdaStats.length} of {edaStats.length} fields
-                              </span>
                             </div>
                           </div>
 
-                          <div className="overflow-x-auto rounded-lg border border-[var(--border)] max-h-[420px] overflow-y-auto">
-                            <table className="w-full text-left text-[11.5px]">
-                              <thead className="bg-[var(--bg-tertiary)] sticky top-0 border-b border-[var(--border)] text-[var(--text-tertiary)] font-mono uppercase text-[9.5px]">
-                                <tr>
-                                  <th className="py-2.5 px-3">Field</th>
-                                  <th className="py-2.5 px-3 w-16">Mandatory</th>
-                                  <th className="py-2.5 px-3 min-w-[130px]">Populated vs Null</th>
-                                  <th className="py-2.5 px-3">Uniques</th>
-                                  <th className="py-2.5 px-3 min-w-[160px]">Format Anomalies (Count & Details)</th>
-                                  <th className="py-2.5 px-3">Status</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-[var(--border)] font-mono">
-                                {displayEdaStats.map((row: any, i: number) => {
+                          <div className="rounded-lg border border-[var(--border)] overflow-hidden">
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left text-[11.5px]">
+                                <thead className="bg-[var(--bg-tertiary)] border-b border-[var(--border)] text-[var(--text-tertiary)] font-mono uppercase text-[9.5px]">
+                                  <tr>
+                                    <th className="py-2.5 px-3">Field</th>
+                                    <th className="py-2.5 px-3 min-w-[130px]">Populated vs Null</th>
+                                    <th className="py-2.5 px-3">Uniques</th>
+                                    <th className="py-2.5 px-3 min-w-[160px]">Format Anomalies (Count & Details)</th>
+                                    <th className="py-2.5 px-3">Status</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-[var(--border)] font-mono">
+                                  {pagedEdaStats.length === 0 ? (
+                                    <tr>
+                                      <td colSpan={5} className="py-6 px-3 text-center text-xs text-[var(--text-tertiary)] font-sans">
+                                        No fields match your filter.
+                                      </td>
+                                    </tr>
+                                  ) : pagedEdaStats.map((row: any, i: number) => {
                                   const st = row.status || 'HEALTHY';
                                   const bc = st === 'HEALTHY' ? { bg: '#10b98115', txt: '#10b981', brd: '#10b98130' }
                                     : st === 'WARNING' ? { bg: '#f59e0b15', txt: '#f59e0b', brd: '#f59e0b30' }
@@ -1659,17 +1765,7 @@ export function Step3Extract() {
                                             </span>
                                           )}
                                           <span>{row.field}</span>
-                                          {row.is_mandatory && (
-                                            <span className="text-[8.5px] px-1 py-0.2 rounded bg-indigo-500/10 text-indigo-500 border border-indigo-500/20 font-bold">REQ</span>
-                                          )}
                                         </div>
-                                      </td>
-                                      <td className="py-2 px-3">
-                                        {row.is_mandatory ? (
-                                          <span className="text-[10px] text-indigo-500 font-bold">Yes</span>
-                                        ) : (
-                                          <span className="text-[10px] text-[var(--text-tertiary)]">No</span>
-                                        )}
                                       </td>
                                       <td className="py-2 px-3">
                                         <div className="flex flex-col gap-1 w-full max-w-[130px]">
@@ -1699,14 +1795,23 @@ export function Step3Extract() {
                                               <Eye className="w-2.5 h-2.5" />
                                               {row.format_anomaly_count} rows
                                             </button>
+                                          ) : (row.is_mandatory && row.null_count > 0) || row.failing_records?.length > 0 || row.status === 'CRITICAL' ? (
+                                            <button
+                                              type="button"
+                                              onClick={() => setInspectingField(row)}
+                                              className="bg-red-500/10 hover:bg-red-500/20 text-red-500 font-bold px-2 py-0.5 rounded text-[9.5px] border border-red-500/30 cursor-pointer transition-all hover:scale-105 flex items-center gap-1"
+                                              title="Click to inspect missing mandatory / failing records"
+                                            >
+                                              <Eye className="w-2.5 h-2.5" />
+                                              {row.null_count > 0 ? row.null_count : (row.failing_records_total || row.failing_records?.length || 0)} rows
+                                            </button>
                                           ) : (
                                             <span className="text-emerald-500 font-semibold text-[9.5px]">0 (Clean)</span>
                                           )}
                                           {row.anomalies && row.anomalies.map((a: string, ai: number) => (
                                             <span
                                               key={ai}
-                                              onClick={() => (row.format_anomaly_count > 0 || (row.is_mandatory && row.null_count > 0)) && setInspectingField(row)}
-                                              className={`bg-[var(--bg-tertiary)] text-[var(--text-secondary)] px-1.5 py-0.5 rounded text-[8.5px] border border-[var(--border)] ${(row.format_anomaly_count > 0 || (row.is_mandatory && row.null_count > 0)) ? 'cursor-pointer hover:border-amber-500/50' : ''}`}
+                                              className="bg-[var(--bg-tertiary)] text-[var(--text-secondary)] px-1.5 py-0.5 rounded text-[8.5px] border border-[var(--border)]"
                                             >
                                               {a}
                                             </span>
@@ -1714,26 +1819,24 @@ export function Step3Extract() {
                                         </div>
                                       </td>
                                       <td className="py-2 px-3">
-                                        <div className="flex items-center gap-2">
-                                          <span style={{ fontSize: 9, padding: '2px 7px', borderRadius: 20, fontWeight: 700, background: bc.bg, color: bc.txt, border: `1px solid ${bc.brd}` }}>
-                                            {st}
-                                          </span>
-                                          {(row.failing_records?.length > 0 || row.format_anomaly_count > 0 || (row.is_mandatory && row.null_count > 0) || row.status === 'CRITICAL') && (
-                                            <button
-                                              type="button"
-                                              onClick={() => setInspectingField(row)}
-                                              className="text-[10px] px-2 py-0.5 rounded-md bg-indigo-500/10 text-indigo-500 hover:bg-indigo-500 hover:text-white transition-all font-semibold cursor-pointer shrink-0"
-                                            >
-                                              Inspect
-                                            </button>
-                                          )}
-                                        </div>
+                                        <span style={{ fontSize: 9, padding: '2px 7px', borderRadius: 20, fontWeight: 700, background: bc.bg, color: bc.txt, border: `1px solid ${bc.brd}` }}>
+                                          {st}
+                                        </span>
                                       </td>
                                     </tr>
                                   );
                                 })}
-                              </tbody>
-                            </table>
+                                </tbody>
+                              </table>
+                            </div>
+                            <TablePaginationFooter
+                              currentPage={edaPage}
+                              totalRows={displayEdaStats.length}
+                              pageSize={EDA_PAGE_SIZE}
+                              onPageChange={setEdaPage}
+                              isFiltered={Boolean(edaSearch.trim())}
+                              accentColor="indigo"
+                            />
                           </div>
                         </div>
                       )}
@@ -2362,20 +2465,53 @@ export function Step3Extract() {
 
       {/* ── FAILING DATA INSPECTOR MODAL ── */}
       {inspectingField && (() => {
-        const fieldFailures = getFieldFailingRecords(inspectingField);
-        const filteredFailures = fieldFailures.filter((f: any) => {
-          if (inspectorFilter === 'critical') return f.severity === 'CRITICAL';
-          if (inspectorFilter === 'warning') return f.severity === 'WARNING';
-          return true;
-        });
+        const useServer = Boolean(state.projectId && inspectorServerData);
+        const clientFailures = useServer ? [] : getFieldFailingRecords(inspectingField);
+        const clientCriticalCount = useServer
+          ? 0
+          : clientFailures.filter((f: any) => f.severity === 'CRITICAL').length;
+        const clientWarningCount = useServer
+          ? 0
+          : clientFailures.filter((f: any) => f.severity === 'WARNING').length;
 
-        const criticalCount = fieldFailures.filter((f: any) => f.severity === 'CRITICAL').length;
-        const warningCount = fieldFailures.filter((f: any) => f.severity === 'WARNING').length;
+        const clientSeverityFiltered = useServer
+          ? []
+          : clientFailures.filter((f: any) => {
+              if (inspectorFilter === 'critical') return f.severity === 'CRITICAL';
+              if (inspectorFilter === 'warning') return f.severity === 'WARNING';
+              return true;
+            });
+
+        const allDefectsCount = useServer
+          ? inspectorServerData!.all_defects_count
+          : clientFailures.length;
+        const criticalCount = useServer
+          ? inspectorServerData!.critical_count
+          : clientCriticalCount;
+        const warningCount = useServer
+          ? inspectorServerData!.warning_count
+          : clientWarningCount;
+
+        const inspectorTotalRows = useServer
+          ? inspectorServerData!.total_rows
+          : clientSeverityFiltered.length;
+        const inspectorTotalPages = Math.max(1, Math.ceil(inspectorTotalRows / INSPECTOR_PAGE_SIZE));
+        const safeInspectorPage = Math.min(Math.max(1, inspectorPage), inspectorTotalPages);
+        const inspectorRows = useServer
+          ? inspectorServerData!.rows
+          : clientSeverityFiltered.slice(
+              (safeInspectorPage - 1) * INSPECTOR_PAGE_SIZE,
+              safeInspectorPage * INSPECTOR_PAGE_SIZE
+            );
+
+        const datasetTotalRecords = useServer
+          ? Math.max(inspectorServerData!.dataset_total_rows, activeTotalRows, reportMetrics.totalRecords || 0)
+          : Math.max((inspectingField.populated_count || 0) + (inspectingField.null_count || 0), activeTotalRows, reportMetrics.totalRecords || 0);
 
         return (
           <div className="fixed inset-0 z-[1000] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
             <div
-              className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-2xl w-full max-w-4xl shadow-2xl flex flex-col max-h-[85vh] overflow-hidden"
+              className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-2xl w-full max-w-4xl shadow-2xl flex flex-col max-h-[88vh] overflow-hidden"
               onClick={e => e.stopPropagation()}
             >
               {/* Header */}
@@ -2396,7 +2532,7 @@ export function Step3Extract() {
                       )}
                     </div>
                     <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-                      Showing <strong>{fieldFailures.length}</strong> defective record(s){inspectingField.failing_records_total && inspectingField.failing_records_total > fieldFailures.length ? ` of ${inspectingField.failing_records_total} affected` : ''} across <strong>{Math.max((inspectingField.populated_count || 0) + (inspectingField.null_count || 0), activeTotalRows, reportMetrics.totalRecords || 0)}</strong> total records
+                      Found <strong>{allDefectsCount}</strong> defective record(s) across <strong>{datasetTotalRecords}</strong> total records
                     </p>
                   </div>
                 </div>
@@ -2411,16 +2547,18 @@ export function Step3Extract() {
 
               {/* Controls bar */}
               <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-3 border-b border-[var(--border)] bg-[var(--bg-primary)]">
-                <div className="flex items-center gap-1.5 text-xs">
+                <div className="flex items-center gap-1.5 text-xs flex-wrap">
                   <span className="text-[11px] font-mono uppercase text-[var(--text-tertiary)] mr-1">Filter:</span>
                   <button
+                    type="button"
                     onClick={() => setInspectorFilter('all')}
                     className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${inspectorFilter === 'all' ? 'bg-indigo-600 text-white shadow-sm' : 'bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}`}
                   >
-                    All Defects ({fieldFailures.length})
+                    All Defects ({allDefectsCount})
                   </button>
                   {criticalCount > 0 && (
                     <button
+                      type="button"
                       onClick={() => setInspectorFilter('critical')}
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${inspectorFilter === 'critical' ? 'bg-red-600 text-white shadow-sm' : 'bg-red-500/10 text-red-500 hover:bg-red-500/20'}`}
                     >
@@ -2429,6 +2567,7 @@ export function Step3Extract() {
                   )}
                   {warningCount > 0 && (
                     <button
+                      type="button"
                       onClick={() => setInspectorFilter('warning')}
                       className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${inspectorFilter === 'warning' ? 'bg-amber-600 text-white shadow-sm' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20'}`}
                     >
@@ -2441,7 +2580,30 @@ export function Step3Extract() {
                   variant="secondary"
                   size="sm"
                   icon={<Download className="w-3.5 h-3.5 text-teal-500" />}
-                  onClick={() => {
+                  onClick={async () => {
+                    if (state.projectId) {
+                      const ok = await downloadServerCsv({
+                        endpoint: '/api/sap/extract/export-field-failures-csv',
+                        projectId: state.projectId,
+                        targetObject: state.obj,
+                        mockCycle: state.activeMock || 'mock-0',
+                        sourceId: activeSourceObj?.id,
+                        extraParams: {
+                          field: String(inspectingField.field),
+                          is_mandatory: String(Boolean(inspectingField.is_mandatory)),
+                          severity: inspectorFilter,
+                        },
+                        filename: `Failures_${inspectingField.field}.csv`,
+                        fallbackRows: clientSeverityFiltered,
+                      });
+                      if (ok) {
+                        toast(`Exported failures for ${inspectingField.field}`, 'ok');
+                      } else {
+                        toast(`Failed to export failures for ${inspectingField.field}`, 'err');
+                      }
+                      return;
+                    }
+
                     const dataset = (state.extracted && state.extracted.length > 0)
                       ? state.extracted
                       : (state.rawData && state.rawData.length > 0 ? state.rawData : (state.uploadedData || []));
@@ -2458,7 +2620,7 @@ export function Step3Extract() {
                     const headers = ['Key Field Name', 'Record Key Value', 'Defective Field Name', 'Offending Data Value', 'Issue Type', 'Issue Description', 'Severity', 'Recommended Remediation'];
                     const csvData = [
                       headers.join(','),
-                      ...filteredFailures.map((f: any) => {
+                      ...clientSeverityFiltered.map((f: any) => {
                         const rowIdx = (typeof f.row_index === 'number' ? f.row_index : 1) - 1;
                         const correspondingRow = dataset[rowIdx];
                         const rawKf = String(f.key_field || '').trim();
@@ -2492,88 +2654,108 @@ export function Step3Extract() {
 
               {/* Table of specific failing data */}
               <div className="flex-1 overflow-y-auto p-6">
-                {filteredFailures.length === 0 ? (
+                {inspectorLoading && !inspectorServerData ? (
+                  <div className="p-8 text-center text-xs text-[var(--text-tertiary)] flex items-center justify-center gap-2">
+                    <RefreshCw className="w-4 h-4 animate-spin text-indigo-500" />
+                    <span>Loading failing records across dataset…</span>
+                  </div>
+                ) : inspectorRows.length === 0 ? (
                   <div className="p-8 text-center text-xs text-[var(--text-tertiary)]">
                     No records match the selected filter.
                   </div>
                 ) : (
-                  <div className="rounded-xl border border-[var(--border)] overflow-hidden">
-                    <table className="w-full text-left text-[11.5px]">
-                      <thead className="bg-[var(--bg-tertiary)] text-[var(--text-tertiary)] font-mono uppercase text-[9.5px] border-b border-[var(--border)]">
-                        <tr>
-                          <th className="py-2.5 px-3 min-w-[160px]">
-                            <div className="flex items-center gap-1 text-[9.5px]">
-                              <Key className="w-3 h-3 text-amber-500" />
-                              <span>Record Key (Field & ID)</span>
-                            </div>
-                          </th>
-                          <th className="py-2.5 px-3 min-w-[240px]">Defective Field & Offending Value</th>
-                          <th className="py-2.5 px-3">Defect Reason</th>
-                          <th className="py-2.5 px-3 w-24">Severity</th>
-                          <th className="py-2.5 px-3 min-w-[180px]">Pipeline Remediation</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--border)] font-mono">
-                        {filteredFailures.map((item: any, idx: number) => {
-                          const isCrit = item.severity === 'CRITICAL';
-                          const rawKf = String(item.key_field || '').trim();
-                          const rawKv = String(item.key_value || '').trim();
-                          const isUnkeyed = !rawKf || rawKf.toLowerCase() === 'row' || !rawKv || /^#\d+$/.test(rawKv);
-                          const keyFieldName = isUnkeyed ? 'Unkeyed' : rawKf;
-                          const keyValue = isUnkeyed ? '(Blank Record)' : rawKv;
-                          const targetFieldName = item.target_field || item.field || inspectingField.field;
-                          const isEmptyVal = !item.value || item.value === '<NULL / EMPTY>' || String(item.value).trim() === '';
+                  <div className={`rounded-xl border border-[var(--border)] overflow-hidden transition-opacity ${inspectorLoading ? 'opacity-60 pointer-events-none' : ''}`}>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-[11.5px]">
+                        <thead className="bg-[var(--bg-tertiary)] text-[var(--text-tertiary)] font-mono uppercase text-[9.5px] border-b border-[var(--border)]">
+                          <tr>
+                            <th className="py-2.5 px-3 min-w-[160px]">
+                              <div className="flex items-center gap-1 text-[9.5px]">
+                                <Key className="w-3 h-3 text-amber-500" />
+                                <span>Record Key (Field & ID)</span>
+                              </div>
+                            </th>
+                            <th className="py-2.5 px-3 min-w-[240px]">Defective Field & Offending Value</th>
+                            <th className="py-2.5 px-3">Defect Reason</th>
+                            <th className="py-2.5 px-3 w-24">Severity</th>
+                            <th className="py-2.5 px-3 min-w-[180px]">Pipeline Remediation</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[var(--border)] font-mono">
+                          {inspectorRows.map((item: any, idx: number) => {
+                            const isCrit = item.severity === 'CRITICAL';
+                            const rawKf = String(item.key_field || '').trim();
+                            const rawKv = String(item.key_value || '').trim();
+                            const isUnkeyed =
+                              !rawKf ||
+                              rawKf.toLowerCase() === 'row' ||
+                              rawKf.toLowerCase() === 'unkeyed' ||
+                              !rawKv ||
+                              /^#\d+$/.test(rawKv) ||
+                              rawKv === '(Blank Record)';
+                            const keyFieldName = isUnkeyed ? 'Blank Row (No Key)' : rawKf;
+                            const keyValue = isUnkeyed ? '(Entire Row Empty)' : rawKv;
+                            const targetFieldName = item.target_field || item.field || inspectingField.field;
+                            const isEmptyVal = !item.value || item.value === '<NULL / EMPTY>' || String(item.value).trim() === '';
 
-                          return (
-                            <tr key={idx} className="hover:bg-[var(--bg-tertiary)]/50 transition-colors">
-                              <td className="py-2.5 px-3">
-                                <div className="flex flex-col gap-0.5">
-                                  <span className="text-[9px] font-mono uppercase text-[var(--text-tertiary)] font-bold tracking-wider flex items-center gap-1">
-                                    <Key className="w-2.5 h-2.5 text-amber-500" />
-                                    {keyFieldName}
-                                  </span>
-                                  <span className={`font-mono font-bold px-2 py-0.5 rounded border text-[11px] inline-block w-fit ${isUnkeyed ? 'text-slate-500 dark:text-slate-400 bg-slate-500/10 border-slate-500/20 italic' : 'text-indigo-600 dark:text-indigo-400 bg-indigo-500/10 border-indigo-500/20'}`}>
-                                    {keyValue}
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="py-2.5 px-3">
-                                <div className="flex flex-col gap-1">
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="text-[9.5px] font-mono font-bold text-amber-600 dark:text-amber-400 bg-amber-500/10 px-1.5 py-0.2 rounded border border-amber-500/20">
-                                      {targetFieldName}
+                            return (
+                              <tr key={`${safeInspectorPage}-${idx}`} className="hover:bg-[var(--bg-tertiary)]/50 transition-colors">
+                                <td className="py-2.5 px-3">
+                                  <div className="flex flex-col gap-0.5">
+                                    <span className="text-[9px] font-mono uppercase text-[var(--text-tertiary)] font-bold tracking-wider flex items-center gap-1">
+                                      <Key className="w-2.5 h-2.5 text-amber-500" />
+                                      {keyFieldName}
+                                    </span>
+                                    <span className={`font-mono font-bold px-2 py-0.5 rounded border text-[11px] inline-block w-fit ${isUnkeyed ? 'text-slate-500 dark:text-slate-400 bg-slate-500/10 border-slate-500/20 italic' : 'text-indigo-600 dark:text-indigo-400 bg-indigo-500/10 border-indigo-500/20'}`}>
+                                      {keyValue}
                                     </span>
                                   </div>
-                                  <span className={`px-2 py-1 rounded-md font-mono text-[11px] w-fit ${isCrit || isEmptyVal ? 'bg-red-500/10 text-red-500 border border-red-500/20 italic' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 font-bold'}`}>
-                                    {isEmptyVal ? '(empty)' : item.value}
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <div className="flex flex-col gap-1">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="text-[9.5px] font-mono font-bold text-amber-600 dark:text-amber-400 bg-amber-500/10 px-1.5 py-0.2 rounded border border-amber-500/20">
+                                        {targetFieldName}
+                                      </span>
+                                    </div>
+                                    <span className={`px-2 py-1 rounded-md font-mono text-[11px] w-fit ${isCrit || isEmptyVal ? 'bg-red-500/10 text-red-500 border border-red-500/20 italic' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 font-bold'}`}>
+                                      {isEmptyVal ? '(empty)' : item.value}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3 text-[var(--text-secondary)] font-sans text-xs">
+                                  {item.issue}
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <span className={`text-[9.5px] font-bold px-2 py-0.5 rounded-full ${isCrit ? 'bg-red-500/15 text-red-500 border border-red-500/30' : 'bg-amber-500/15 text-amber-500 border border-amber-500/30'}`}>
+                                    {item.severity}
                                   </span>
-                                </div>
-                              </td>
-                              <td className="py-2.5 px-3 text-[var(--text-secondary)] font-sans text-xs">
-                                {item.issue}
-                              </td>
-                              <td className="py-2.5 px-3">
-                                <span className={`text-[9.5px] font-bold px-2 py-0.5 rounded-full ${isCrit ? 'bg-red-500/15 text-red-500 border border-red-500/30' : 'bg-amber-500/15 text-amber-500 border border-amber-500/30'}`}>
-                                  {item.severity}
-                                </span>
-                              </td>
-                              <td className="py-2.5 px-3 text-[var(--text-tertiary)] font-sans text-[11px]">
-                                {item.remediation}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
+                                </td>
+                                <td className="py-2.5 px-3 text-[var(--text-tertiary)] font-sans text-[11px]">
+                                  {item.remediation}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 )}
               </div>
 
+              {/* Pagination Footer */}
+              <TablePaginationFooter
+                currentPage={safeInspectorPage}
+                totalRows={inspectorTotalRows}
+                pageSize={INSPECTOR_PAGE_SIZE}
+                onPageChange={setInspectorPage}
+                isFiltered={inspectorFilter !== 'all'}
+                accentColor="indigo"
+              />
+
               {/* Modal Footer */}
-              <div className="flex items-center justify-between px-6 py-3.5 border-t border-[var(--border)] bg-[var(--bg-secondary)]/40 text-xs">
-                <span className="text-[var(--text-tertiary)]">
-                  Showing {filteredFailures.length} records with data anomalies
-                </span>
+              <div className="flex items-center justify-end px-6 py-3 border-t border-[var(--border)] bg-[var(--bg-secondary)]/40 text-xs">
                 <Button variant="secondary" size="sm" onClick={() => setInspectingField(null)}>
                   Close Inspector
                 </Button>
