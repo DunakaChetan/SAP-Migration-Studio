@@ -9,6 +9,14 @@ from pydantic import BaseModel
 from routers.validate import generate_dynamic_rules, GenerateRulesRequest
 from agents.cleanser_agent import run_cleanser
 from services.supabase_client import supabase_service
+from services.dataset_store import (
+    cache_stage_dataset,
+    load_stage_dataset,
+    paginate_rows,
+    parse_csv_param,
+    resolve_object_id,
+    stream_csv_response,
+)
 
 router = APIRouter()
 
@@ -19,11 +27,12 @@ class FlowRequest(BaseModel):
     standard_rules_config: list[dict] | None = None
     excluded_validation_rules: list[str] | None = None
     mock_cycle: str | None = "mock-0"
+    preview_limit: int | None = None
 
 class SaveRequest(BaseModel):
     project_id: str
     target_object: str
-    payload: list
+    payload: list | None = None
     mock_cycle: str | None = "mock-0"
 
 def parse_cleaned_csv(csv_path: Path):
@@ -32,30 +41,100 @@ def parse_cleaned_csv(csv_path: Path):
     df = df.fillna("")
     return df.to_dict(orient="records")
 
+
+def _normalize_validation_issues(raw_payload) -> list[dict]:
+    """Ensure validation issues are flat Cleanser-compatible dicts (never row-level validated dicts)."""
+    raw_items = (
+        raw_payload.get("issues", [])
+        if isinstance(raw_payload, dict)
+        else (raw_payload if isinstance(raw_payload, list) else [])
+    )
+    normalized: list[dict] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        if ("errs" in item or "warns" in item) and not (item.get("rule_code") or item.get("rule")):
+            idx_val = item.get("idx")
+            row_num = item.get("row_number") or item.get("row") or ((int(idx_val) + 1) if idx_val is not None else 1)
+            pk_val = item.get("primary_key") or item.get("primary_key_value") or f"Row #{row_num}"
+            for iss in (item.get("errs") or []) + (item.get("warns") or []):
+                if not isinstance(iss, dict):
+                    continue
+                normalized.append({
+                    "rule_code": iss.get("rule") or "UNKNOWN",
+                    "row_number": row_num,
+                    "primary_key_value": pk_val,
+                    "field_name": iss.get("f") or "",
+                    "severity": iss.get("sev") or "ERROR",
+                    "reason": iss.get("m") or "Validation issue",
+                    "invalid_value": "",
+                })
+        else:
+            normalized.append(item)
+    return normalized
+
+
+def _extract_row_pk(row_dict: dict) -> str:
+    if not isinstance(row_dict, dict):
+        return ""
+    for k in ("KUNNR", "LIFNR", "MATNR", "CUSTOMER_ID", "VENDOR_ID", "MATERIAL_ID"):
+        val = row_dict.get(k) or row_dict.get(k.lower())
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return ""
+
+
+def _enrich_warnings_with_row_context(warnings: list, cleaned_data: list[dict]) -> list:
+    if not isinstance(warnings, list) or not cleaned_data:
+        return warnings
+    enriched = []
+    for w in warnings:
+        if not isinstance(w, dict):
+            enriched.append(w)
+            continue
+        w_copy = dict(w)
+        row_num = w_copy.get("row")
+        field_name = str(w_copy.get("field") or "")
+        if isinstance(row_num, int) and 1 <= row_num <= len(cleaned_data):
+            row_obj = cleaned_data[row_num - 1]
+            if isinstance(row_obj, dict):
+                if field_name and field_name in row_obj:
+                    w_copy["current_value"] = str(row_obj.get(field_name) or "")
+                elif field_name:
+                    match_k = next((k for k in row_obj.keys() if str(k).lower() == field_name.lower()), None)
+                    w_copy["current_value"] = str(row_obj.get(match_k) or "") if match_k else ""
+                pk_val = _extract_row_pk(row_obj)
+                if pk_val:
+                    w_copy["primary_key"] = pk_val
+        enriched.append(w_copy)
+    return enriched
+
+
 @router.get("/validation-rules")
 async def get_validation_report_rules(project_id: str, target_object: str, mock_cycle: str = "mock-0"):
     client = supabase_service.get_client()
-    res_obj = client.table("sap_objects").select("id").ilike("name", target_object).execute()
-    if not res_obj.data:
-        return {"rules": []}
-    object_id = res_obj.data[0]["id"]
-    res_val = client.table("validation_report").select("payload").eq("project_id", project_id).eq("object_id", object_id).eq("mock_cycle", mock_cycle).order("created_at", desc=True).limit(1).execute()
-    validation_payload = res_val.data[0]["payload"] if res_val.data else []
+    val_bundle = load_stage_dataset(
+        client,
+        stage="validate",
+        project_id=project_id,
+        target_object=target_object,
+        mock_cycle=mock_cycle or "mock-0",
+        prefer_cache=True,
+    )
+    issues = _normalize_validation_issues(val_bundle.get("rows", []))
 
     rules_map = {}
-    issues = validation_payload.get("issues", []) if isinstance(validation_payload, dict) else (validation_payload if isinstance(validation_payload, list) else [])
     for issue in issues:
-        if isinstance(issue, dict):
-            rule_code = issue.get("rule_code") or issue.get("rule") or "UNKNOWN"
-            if rule_code not in rules_map:
-                rules_map[rule_code] = {
-                    "rule_code": rule_code,
-                    "field": issue.get("field") or "MULTIPLE",
-                    "message": issue.get("message") or issue.get("reason") or "Validation issue",
-                    "count": 0,
-                    "enabled": True,
-                }
-            rules_map[rule_code]["count"] += 1
+        rule_code = issue.get("rule_code") or issue.get("rule") or "UNKNOWN"
+        if rule_code not in rules_map:
+            rules_map[rule_code] = {
+                "rule_code": rule_code,
+                "field": issue.get("field_name") or issue.get("field") or "MULTIPLE",
+                "message": issue.get("message") or issue.get("reason") or "Validation issue",
+                "count": 0,
+                "enabled": True,
+            }
+        rules_map[rule_code]["count"] += 1
 
     return {"rules": list(rules_map.values())}
 
@@ -65,22 +144,33 @@ async def cleanser_flow(req: FlowRequest):
     mock_cycle = req.mock_cycle or "mock-0"
     
     # 1. Fetch Object ID
-    res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-    if not res_obj.data:
+    object_id = resolve_object_id(client, req.target_object)
+    if not object_id:
         raise HTTPException(status_code=400, detail="Target object not found")
-    object_id = res_obj.data[0]["id"]
     
-    # 2. Fetch Harmonized Data
-    res_harm = client.table("harmonized_data").select("payload").eq("project_id", req.project_id).eq("object_id", object_id).eq("mock_cycle", mock_cycle).order("created_at", desc=True).limit(1).execute()
-    if not res_harm.data:
+    # 2. Fetch Harmonized Data (cache-first, fallback to DB)
+    harm_bundle = load_stage_dataset(
+        client,
+        stage="harmonize",
+        project_id=req.project_id,
+        target_object=req.target_object,
+        mock_cycle=mock_cycle,
+        prefer_cache=True,
+    )
+    harmonized_data = harm_bundle.get("rows", [])
+    if not harmonized_data:
         raise HTTPException(status_code=400, detail="No harmonized data found for this project/object")
-    harmonized_data = res_harm.data[0]["payload"]
-    if isinstance(harmonized_data, dict) and "rows" in harmonized_data:
-        harmonized_data = harmonized_data["rows"]
     
-    # 3. Fetch complete Validation Report payload.
-    res_val = client.table("validation_report").select("payload").eq("project_id", req.project_id).eq("object_id", object_id).eq("mock_cycle", mock_cycle).order("created_at", desc=True).limit(1).execute()
-    validation_payload = res_val.data[0]["payload"] if res_val.data else []
+    # 3. Fetch Validation Report payload (cache-first, fallback to DB)
+    val_bundle = load_stage_dataset(
+        client,
+        stage="validate",
+        project_id=req.project_id,
+        target_object=req.target_object,
+        mock_cycle=mock_cycle,
+        prefer_cache=True,
+    )
+    validation_payload = _normalize_validation_issues(val_bundle.get("rows", []))
 
     # 4. Fetch Dynamic Rules from Supabase for Cleanse ONLY (source == 'cleanse')
     res_rules = (
@@ -101,17 +191,6 @@ async def cleanser_flow(req: FlowRequest):
             elif isinstance(p, dict):
                 all_dynamic_rules.append(p)
 
-    val_issues = validation_payload.get('issues', []) if isinstance(validation_payload, dict) else validation_payload
-    val_rules_summary = sorted({iss.get('rule_code') or iss.get('rule') for iss in val_issues if isinstance(iss, dict)})
-    print(f"\n{'='*70}")
-    print(f"🌟 [CLEANSER API] /api/sap/cleanser/flow invoked")
-    print(f"📁 Project: {req.project_id} | Target Object: {req.target_object}")
-    print(f"📊 Harmonized records count: {len(harmonized_data)}")
-    print(f"🔍 Validation report issues count: {len(val_issues)}")
-    print(f"📋 Validation rule codes in report: {val_rules_summary}")
-    print(f"⚡ Custom dynamic prompts received from Step 6: {req.custom_prompts}")
-    print(f"💾 Stored dynamic rules in DB: {len(all_dynamic_rules)}")
-
     # 5. Compile custom AI dynamic prompts if provided
     if req.custom_prompts:
         actual_cols = list(harmonized_data[0].keys()) if harmonized_data and isinstance(harmonized_data[0], dict) else None
@@ -126,7 +205,6 @@ async def cleanser_flow(req: FlowRequest):
         for r in compiled:
             if isinstance(r, dict):
                 r["is_custom_step6"] = True
-        print(f"🤖 [CLEANSER API] Compiled {len(compiled)} dynamic rules from custom prompts")
         all_dynamic_rules.extend(compiled)
 
     with TemporaryDirectory(prefix="sap_cleanser_") as tmp_dir:
@@ -150,17 +228,33 @@ async def cleanser_flow(req: FlowRequest):
                 excluded_validation_rules=req.excluded_validation_rules,
             )
             cleaned_data = parse_cleaned_csv(output_csv_path)
-            print(f"🎉 [CLEANSER API] Cleanser completed! Output rows: {len(cleaned_data)}")
-            print(f"{'='*70}\n")
+            if isinstance(summary, dict) and isinstance(summary.get("warnings"), list):
+                summary["warnings"] = _enrich_warnings_with_row_context(summary["warnings"], cleaned_data)
         except Exception as exc:
-            print(f"❌ [CLEANSER API] Cleanser failed: {exc}")
             traceback.print_exc()
             raise HTTPException(status_code=500, detail=f"Cleanser failed: {exc}") from exc
+
+    cache_stage_dataset(
+        stage="cleanse",
+        project_id=req.project_id,
+        target_object=req.target_object,
+        mock_cycle=mock_cycle,
+        rows=cleaned_data,
+        tables=harm_bundle.get("tables", []),
+        meta={"summary": summary},
+    )
+
+    out_cleaned = (
+        cleaned_data[:req.preview_limit]
+        if (req.preview_limit and req.preview_limit > 0)
+        else cleaned_data
+    )
 
     return {
         "success": True,
         "summary": summary,
-        "cleaned": cleaned_data,
+        "cleaned": out_cleaned,
+        "total_rows": len(cleaned_data),
     }
 
 
@@ -204,17 +298,218 @@ async def cleanser_upload_csv(
     }
 
 
+class ManualFixItem(BaseModel):
+    row: int
+    field: str
+    value: str
+    rule_code: str = "MANUAL_OVERRIDE"
+
+
+class ApplyManualFixesRequest(BaseModel):
+    project_id: str
+    target_object: str
+    fixes: list[ManualFixItem]
+    mock_cycle: str | None = "mock-0"
+    preview_limit: int = 15
+
+
+@router.post("/apply-manual-fixes")
+def apply_manual_fixes_server(req: ApplyManualFixesRequest):
+    """Apply Manual Remediation Studio fixes to the full cached cleansed dataset."""
+    client = supabase_service.get_client()
+    mock_cycle = req.mock_cycle or "mock-0"
+    bundle = load_stage_dataset(
+        client,
+        stage="cleanse",
+        project_id=req.project_id,
+        target_object=req.target_object,
+        mock_cycle=mock_cycle,
+        prefer_cache=True,
+    )
+    cleaned_data = list(bundle.get("rows", []))
+    if not cleaned_data:
+        raise HTTPException(status_code=400, detail="No cleansed dataset found to update.")
+
+    meta = dict(bundle.get("meta") or {})
+    summary = dict(meta.get("summary") or {}) if isinstance(meta.get("summary"), dict) else {}
+    manual_items = []
+    applied_keys = set()
+
+    for fix in req.fixes:
+        row_idx = int(fix.row) - 1
+        if 0 <= row_idx < len(cleaned_data) and isinstance(cleaned_data[row_idx], dict):
+            row_copy = dict(cleaned_data[row_idx])
+            old_val = row_copy.get(fix.field, "")
+            row_copy[fix.field] = fix.value
+            cleaned_data[row_idx] = row_copy
+            manual_items.append({
+                "rule_code": "MANUAL_OVERRIDE",
+                "row": fix.row,
+                "field": fix.field,
+                "old": str(old_val),
+                "new": str(fix.value),
+            })
+            applied_keys.add((fix.row, fix.field, fix.rule_code))
+
+    # Update cached summary warnings & manual fixes if available
+    if isinstance(summary.get("warnings"), list):
+        summary["warnings"] = [
+            w for w in summary["warnings"]
+            if not (isinstance(w, dict) and (w.get("row"), w.get("field"), w.get("rule_code")) in applied_keys)
+        ]
+        summary["warnings"] = _enrich_warnings_with_row_context(summary["warnings"], cleaned_data)
+
+    meta["summary"] = summary
+    cache_stage_dataset(
+        stage="cleanse",
+        project_id=req.project_id,
+        target_object=req.target_object,
+        mock_cycle=mock_cycle,
+        rows=cleaned_data,
+        tables=bundle.get("tables", []),
+        meta=meta,
+    )
+
+    return {
+        "success": True,
+        "applied_count": len(manual_items),
+        "manual_fix_items": manual_items,
+        "cleaned": cleaned_data[:req.preview_limit],
+        "total_rows": len(cleaned_data),
+    }
+
+
+@router.get("/export-warnings-csv")
+def export_warnings_csv(
+    project_id: str,
+    target_object: str = "CUSTOMER",
+    mock_cycle: str = "mock-0",
+    filename: str = "warnings_records.csv",
+):
+    """Stream full warning rows from server cache without client memory bloat."""
+    client = supabase_service.get_client()
+    bundle = load_stage_dataset(
+        client,
+        stage="cleanse",
+        project_id=project_id,
+        target_object=target_object,
+        mock_cycle=mock_cycle or "mock-0",
+        prefer_cache=True,
+    )
+    cleaned_data = bundle.get("rows", [])
+    summary = (bundle.get("meta") or {}).get("summary") or {}
+    warnings = summary.get("warnings") if isinstance(summary, dict) else []
+    if isinstance(warnings, dict):
+        warnings = warnings.get("items", [])
+
+    warning_map: dict[int, list[str]] = {}
+    for w in warnings or []:
+        if isinstance(w, dict):
+            r_idx = int(w.get("row") or 1) - 1
+            warning_map.setdefault(r_idx, []).append(f"[{w.get('field', 'GENERAL')}] {w.get('reason') or w.get('message') or 'Manual review'}")
+
+    export_rows = []
+    for idx, row in enumerate(cleaned_data):
+        if idx in warning_map and isinstance(row, dict):
+            export_rows.append({"_WARNING_ISSUE": " | ".join(warning_map[idx]), **row})
+
+    if not export_rows:
+        raise HTTPException(status_code=404, detail="No warning rows available to export.")
+    return stream_csv_response(export_rows, filename=filename)
+
+
+@router.get("/rows")
+def get_cleanser_rows_page(
+    project_id: str,
+    target_object: str = "CUSTOMER",
+    mock_cycle: str = "mock-0",
+    page: int = 1,
+    page_size: int = 15,
+    key_filter: str = "",
+    columns: str | None = None,
+    key_columns: str | None = None,
+):
+    try:
+        client = supabase_service.get_client()
+        bundle = load_stage_dataset(
+            client,
+            stage="cleanse",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+        )
+        rows = bundle.get("rows", [])
+        paged = paginate_rows(
+            rows,
+            page=page,
+            page_size=page_size,
+            key_filter=key_filter,
+            key_columns=parse_csv_param(key_columns),
+            columns=parse_csv_param(columns),
+        )
+        return {"status": "success", **paged}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.get("/export-csv")
+def export_cleanser_csv(
+    project_id: str,
+    target_object: str = "CUSTOMER",
+    mock_cycle: str = "mock-0",
+    key_filter: str = "",
+    columns: str | None = None,
+    key_columns: str | None = None,
+    filename: str = "cleansed_data.csv",
+):
+    try:
+        client = supabase_service.get_client()
+        bundle = load_stage_dataset(
+            client,
+            stage="cleanse",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+        )
+        rows = bundle.get("rows", [])
+        if not rows:
+            raise HTTPException(status_code=404, detail="No cleansed data available to export.")
+        return stream_csv_response(
+            rows,
+            filename=filename,
+            columns=parse_csv_param(columns),
+            key_filter=key_filter,
+            key_columns=parse_csv_param(key_columns),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @router.post("/save")
 async def cleanser_save(req: SaveRequest):
     client = supabase_service.get_client()
     try:
-        # Fetch Object ID
-        res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-        if not res_obj.data:
+        object_id = resolve_object_id(client, req.target_object)
+        if not object_id:
             raise HTTPException(status_code=400, detail="Target object not found")
-        object_id = res_obj.data[0]["id"]
         mock_cycle = req.mock_cycle or "mock-0"
-        
+
+        payload_rows = req.payload
+        if not payload_rows:
+            cached = load_stage_dataset(
+                client,
+                stage="cleanse",
+                project_id=req.project_id,
+                target_object=req.target_object,
+                mock_cycle=mock_cycle,
+                prefer_cache=True,
+            )
+            payload_rows = cached.get("rows", [])
+
         # Delete old for this mock cycle
         client.table("cleansed_data") \
             .delete() \
@@ -224,13 +519,23 @@ async def cleanser_save(req: SaveRequest):
             .execute()
             
         # Insert new
-        res = client.table("cleansed_data").insert({
+        client.table("cleansed_data").insert({
             "project_id": req.project_id,
             "object_id": object_id,
             "mock_cycle": mock_cycle,
-            "payload": req.payload
+            "payload": payload_rows or []
         }).execute()
+
+        cache_stage_dataset(
+            stage="cleanse",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=mock_cycle,
+            rows=payload_rows or [],
+        )
         
-        return {"success": True, "inserted": len(req.payload)}
+        return {"success": True, "inserted": len(payload_rows or [])}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

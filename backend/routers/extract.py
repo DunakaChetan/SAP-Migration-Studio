@@ -13,6 +13,14 @@ import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 from agents.extract_agent import ExtractAgent
 from services.supabase_client import supabase_service
+from services.dataset_store import (
+    cache_stage_dataset,
+    load_stage_dataset,
+    paginate_rows,
+    parse_csv_param,
+    resolve_object_id,
+    stream_csv_response,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +193,9 @@ def fetch_schema(req: FetchSampleRequest):
 class ExecuteExtractionRequest(ConnectionRequest):
     target_object: str
     mappings: list
+    project_id: Optional[str] = None
+    mock_cycle: Optional[str] = "mock-0"
+    preview_limit: Optional[int] = None
 
 @router.post("/execute")
 @router.post("/live")
@@ -214,10 +225,23 @@ def execute_extraction(req: ExecuteExtractionRequest):
             target_object=req.target_object,
             mappings=req.mappings
         )
+
+        if req.project_id:
+            cache_stage_dataset(
+                stage="extract",
+                project_id=req.project_id,
+                target_object=req.target_object,
+                mock_cycle=req.mock_cycle or "mock-0",
+                rows=harmonized_data,
+                tables=tables,
+            )
+
+        out_rows = harmonized_data[:req.preview_limit] if req.preview_limit and req.preview_limit > 0 else harmonized_data
         
         return {
             "status": "success", 
-            "data": harmonized_data,
+            "data": out_rows,
+            "total_rows": len(harmonized_data),
             "tables": tables,
             "eda_stats": quality_report.get("eda_stats", []),
             "compliance_data": quality_report.get("compliance_data", []),
@@ -230,13 +254,23 @@ def execute_extraction(req: ExecuteExtractionRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
+async def upload_file(
+    file: UploadFile = File(...),
+    limit: Optional[int] = Form(None),
+    preview_limit: Optional[int] = Form(None),
+    project_id: Optional[str] = Form(None),
+    target_object: Optional[str] = Form(None),
+    mock_cycle: Optional[str] = Form("mock-0"),
+    source_id: Optional[str] = Form(None),
+):
     try:
         contents = await file.read()
-        if file.filename.endswith('.csv'):
-            df = pd.read_csv(io.BytesIO(contents))
-        elif file.filename.endswith(('.xls', '.xlsx')):
-            df = pd.read_excel(io.BytesIO(contents))
+        read_nrows = (int(limit) + 3) if (limit and int(limit) > 0) else None
+        fname = (file.filename or "").lower()
+        if fname.endswith('.csv'):
+            df = pd.read_csv(io.BytesIO(contents), nrows=read_nrows)
+        elif fname.endswith(('.xls', '.xlsx')):
+            df = pd.read_excel(io.BytesIO(contents), nrows=read_nrows)
         else:
             raise HTTPException(status_code=400, detail="Only CSV and Excel files are supported")
         
@@ -246,10 +280,32 @@ async def upload_file(file: UploadFile = File(...)):
         # Check for 2-header row structure (e.g. Table Names in row 0, Field Names in row 1)
         df = normalize_two_row_headers(df, drop_second_row=True)
 
+        if limit and int(limit) > 0:
+            df = df.head(int(limit))
+
         headers = list(df.columns)
         data = df.to_dict(orient="records")
+        total_rows = len(data)
+
+        if project_id and (not limit):
+            cache_stage_dataset(
+                stage="source",
+                project_id=project_id,
+                target_object=target_object or "",
+                mock_cycle=mock_cycle or "mock-0",
+                rows=data,
+                meta={"headers": headers, "filename": file.filename},
+                extra=source_id or "",
+            )
+
+        out_data = data[:preview_limit] if (preview_limit and preview_limit > 0) else data
         
-        return {"status": "success", "headers": headers, "data": data}
+        return {
+            "status": "success",
+            "headers": headers,
+            "data": out_data,
+            "total_rows": total_rows,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to process file: {str(e)}")
 
@@ -283,7 +339,11 @@ async def upload_preview(files: List[UploadFile] = File(...)):
 @router.post("/upload-merge")
 async def upload_merge(
     join_config: str = Form(...),
-    files: List[UploadFile] = File(...)
+    files: List[UploadFile] = File(...),
+    preview_limit: Optional[int] = Form(None),
+    project_id: Optional[str] = Form(None),
+    target_object: Optional[str] = Form(None),
+    mock_cycle: Optional[str] = Form("mock-0"),
 ):
     try:
         config = json.loads(join_config)
@@ -420,8 +480,26 @@ async def upload_merge(
         merged_df = merged_df.fillna("").replace(["nan", "None", "<NA>"], "")
         headers = list(merged_df.columns)
         data = merged_df.to_dict(orient="records")
+        total_rows = len(data)
+
+        if project_id:
+            cache_stage_dataset(
+                stage="source",
+                project_id=project_id,
+                target_object=target_object or "",
+                mock_cycle=mock_cycle or "mock-0",
+                rows=data,
+                meta={"headers": headers, "merged": True},
+            )
+
+        out_data = data[:preview_limit] if (preview_limit and preview_limit > 0) else data
         
-        return {"status": "success", "headers": headers, "data": data}
+        return {
+            "status": "success",
+            "headers": headers,
+            "data": out_data,
+            "total_rows": total_rows,
+        }
         
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Merge failed: {str(e)}")
@@ -429,7 +507,11 @@ async def upload_merge(
 class ExecuteFileRequest(BaseModel):
     target_object: str
     mappings: list
-    raw_data: list
+    raw_data: Optional[list] = None
+    project_id: Optional[str] = None
+    mock_cycle: Optional[str] = "mock-0"
+    preview_limit: Optional[int] = None
+    source_id: Optional[str] = None
 
 @router.post("/execute_file")
 def execute_file_extraction(req: ExecuteFileRequest):
@@ -437,6 +519,27 @@ def execute_file_extraction(req: ExecuteFileRequest):
         agent = ExtractAgent()
         
         raw_data = req.raw_data or []
+        if not raw_data and req.project_id:
+            client = supabase_service.get_client()
+            bundle = load_stage_dataset(
+                client,
+                stage="source",
+                project_id=req.project_id,
+                target_object=req.target_object,
+                mock_cycle=req.mock_cycle or "mock-0",
+                extra=req.source_id or "",
+            )
+            raw_data = bundle.get("rows", [])
+            if not raw_data:
+                bundle = load_stage_dataset(
+                    client,
+                    stage="extract",
+                    project_id=req.project_id,
+                    target_object=req.target_object,
+                    mock_cycle=req.mock_cycle or "mock-0",
+                )
+                raw_data = bundle.get("rows", [])
+
         mapping_src_fields = set(
             str(m.get('src', '')).split('.')[-1].lower() 
             for m in req.mappings if m.get('src')
@@ -524,10 +627,27 @@ def execute_file_extraction(req: ExecuteFileRequest):
             target_object=req.target_object,
             mappings=req.mappings
         )
+
+        if req.project_id:
+            cache_stage_dataset(
+                stage="extract",
+                project_id=req.project_id,
+                target_object=req.target_object,
+                mock_cycle=req.mock_cycle or "mock-0",
+                rows=harmonized_results,
+                tables=tables,
+            )
+
+        out_rows = (
+            harmonized_results[:req.preview_limit]
+            if (req.preview_limit and req.preview_limit > 0)
+            else harmonized_results
+        )
         
         return {
             "status": "success", 
-            "data": harmonized_results,
+            "data": out_rows,
+            "total_rows": len(harmonized_results),
             "tables": tables,
             "eda_stats": quality_report.get("eda_stats", []),
             "compliance_data": quality_report.get("compliance_data", []),
@@ -542,7 +662,7 @@ def execute_file_extraction(req: ExecuteFileRequest):
 class SaveExtractionRequest(BaseModel):
     project_id: str
     target_object: str
-    payload: list = []
+    payload: Optional[list] = None
     tables: Optional[list] = None
     mock_cycle: Optional[str] = "mock-0"
 
@@ -550,17 +670,26 @@ class SaveExtractionRequest(BaseModel):
 def save_extraction(req: SaveExtractionRequest):
     try:
         client = supabase_service.get_client()
-        # Resolve target_object name to object_id
-        res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-        if not res_obj.data:
-            clean_name = "Customer" if "CUSTOMER" in req.target_object.upper() else ("Vendor" if "VENDOR" in req.target_object.upper() else "Material")
-            res_obj = client.table("sap_objects").select("id").ilike("name", clean_name).execute()
-
-        if not res_obj.data:
+        object_id = resolve_object_id(client, req.target_object)
+        if not object_id:
             raise HTTPException(status_code=400, detail=f"SAP object '{req.target_object}' not found.")
-        object_id = res_obj.data[0]["id"]
         mock_cycle = req.mock_cycle or "mock-0"
-        
+
+        payload_rows = req.payload
+        tables_to_save = req.tables
+        if not payload_rows:
+            cached = load_stage_dataset(
+                client,
+                stage="extract",
+                project_id=req.project_id,
+                target_object=req.target_object,
+                mock_cycle=mock_cycle,
+                prefer_cache=True,
+            )
+            payload_rows = cached.get("rows", [])
+            if tables_to_save is None:
+                tables_to_save = cached.get("tables", [])
+
         # Delete old extraction if any for this mock cycle
         client.table("extracted_data") \
             .delete() \
@@ -571,56 +700,167 @@ def save_extraction(req: SaveExtractionRequest):
             
         # Store both flat rows and separated tables
         stored_payload = {
-            "rows": req.payload,
-            "tables": req.tables or []
-        } if req.tables else req.payload
+            "rows": payload_rows or [],
+            "tables": tables_to_save or []
+        } if tables_to_save else (payload_rows or [])
 
         # Insert the new payload
-        res = client.table("extracted_data").insert({
+        client.table("extracted_data").insert({
             "project_id": req.project_id,
             "object_id": object_id,
             "mock_cycle": mock_cycle,
             "payload": stored_payload
         }).execute()
+
+        cache_stage_dataset(
+            stage="extract",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=mock_cycle,
+            rows=payload_rows or [],
+            tables=tables_to_save or [],
+        )
         
-        return {"status": "success", "message": "Extraction saved to database."}
+        return {"status": "success", "message": "Extraction saved to database.", "total_rows": len(payload_rows or [])}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to save extraction: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to save extraction: {str(e)}")
 
 @router.get("/load/{project_id}")
-def load_saved_extraction(project_id: str, target_object: Optional[str] = None, mock_cycle: Optional[str] = "mock-0"):
+def load_saved_extraction(
+    project_id: str,
+    target_object: Optional[str] = None,
+    mock_cycle: Optional[str] = "mock-0",
+    page: Optional[int] = None,
+    page_size: int = 15,
+    key_filter: str = "",
+    columns: Optional[str] = None,
+    key_columns: Optional[str] = None,
+):
     try:
         client = supabase_service.get_client()
-        query = client.table("extracted_data").select("*, sap_objects(name)").eq("project_id", project_id)
-        if mock_cycle:
-            query = query.eq("mock_cycle", mock_cycle)
-        if target_object:
-            clean_name = "Customer" if "CUSTOMER" in target_object.upper() else ("Vendor" if "VENDOR" in target_object.upper() else "Material")
-            res_obj = client.table("sap_objects").select("id").ilike("name", clean_name).execute()
-            if res_obj.data:
-                query = query.eq("object_id", res_obj.data[0]["id"])
-                
-        res = query.order("created_at", desc=True).limit(1).execute()
-        if not res.data:
-            return {"status": "not_found", "data": [], "tables": []}
-            
-        raw_payload = res.data[0].get("payload")
-        if isinstance(raw_payload, dict) and "tables" in raw_payload:
+        bundle = load_stage_dataset(
+            client,
+            stage="extract",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+        )
+        rows = bundle.get("rows", [])
+        tables = bundle.get("tables", [])
+        if not rows and not tables:
+            return {"status": "not_found", "data": [], "tables": [], "total_rows": 0}
+
+        if page is not None:
+            paged = paginate_rows(
+                rows,
+                page=page,
+                page_size=page_size,
+                key_filter=key_filter,
+                key_columns=parse_csv_param(key_columns),
+                columns=parse_csv_param(columns),
+            )
             return {
                 "status": "success",
-                "data": raw_payload.get("rows", []),
-                "tables": raw_payload.get("tables", [])
+                "data": paged["rows"],
+                "tables": tables,
+                "total_rows": paged["total_rows"],
+                "unfiltered_total": paged["unfiltered_total"],
+                "page": paged["page"],
+                "page_size": paged["page_size"],
+                "total_pages": paged["total_pages"],
             }
-        elif isinstance(raw_payload, list):
-            return {
-                "status": "success",
-                "data": raw_payload,
-                "tables": []
-            }
-        return {"status": "success", "data": [], "tables": []}
+
+        return {
+            "status": "success",
+            "data": rows,
+            "tables": tables,
+            "total_rows": len(rows),
+        }
     except Exception as e:
         logger.error(f"Failed to load extraction: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/rows")
+def get_extract_rows_page(
+    project_id: str,
+    target_object: Optional[str] = None,
+    mock_cycle: Optional[str] = "mock-0",
+    stage: str = "extract",
+    source_id: str = "",
+    page: int = 1,
+    page_size: int = 15,
+    key_filter: str = "",
+    columns: Optional[str] = None,
+    key_columns: Optional[str] = None,
+):
+    try:
+        client = supabase_service.get_client()
+        bundle = load_stage_dataset(
+            client,
+            stage=stage,
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+            extra=source_id,
+        )
+        rows = bundle.get("rows", [])
+        paged = paginate_rows(
+            rows,
+            page=page,
+            page_size=page_size,
+            key_filter=key_filter,
+            key_columns=parse_csv_param(key_columns),
+            columns=parse_csv_param(columns),
+        )
+        return {"status": "success", **paged}
+    except Exception as e:
+        logger.error(f"Failed to paginate extraction rows: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/export-csv")
+def export_extract_csv(
+    project_id: str,
+    target_object: Optional[str] = None,
+    mock_cycle: Optional[str] = "mock-0",
+    stage: str = "extract",
+    source_id: str = "",
+    key_filter: str = "",
+    columns: Optional[str] = None,
+    key_columns: Optional[str] = None,
+    filename: str = "extracted_data.csv",
+):
+    try:
+        client = supabase_service.get_client()
+        bundle = load_stage_dataset(
+            client,
+            stage=stage,
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+            extra=source_id,
+        )
+        rows = bundle.get("rows", [])
+        if not rows:
+            raise HTTPException(status_code=404, detail="No rows available to export.")
+        return stream_csv_response(
+            rows,
+            filename=filename,
+            columns=parse_csv_param(columns),
+            key_filter=key_filter,
+            key_columns=parse_csv_param(key_columns),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to export extract CSV: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 class AISummaryRequest(BaseModel):

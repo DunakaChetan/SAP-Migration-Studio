@@ -4,6 +4,7 @@ import { useMigration } from '@/store/migration-store';
 import { useToast } from '@/components/ui/toast';
 import { useLoading } from '@/components/ui/loading-overlay';
 import { dl, expCSV } from '@/lib/utils';
+import { ServerDataTableCard } from '@/components/shared/ServerDataTableCard';
 import { jsPDF } from 'jspdf';
 import {
   PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button,
@@ -848,7 +849,8 @@ export function Step7Transform() {
             active: true,
             operation: r.action || r.operation
           })),
-          fallback_data: baseData
+          preview_limit: 15,
+          fallback_data: state.projectId ? undefined : baseData
         })
       });
 
@@ -858,7 +860,9 @@ export function Step7Transform() {
       }
 
       const data = await res.json();
+      const totalRows = Number(data.total_rows ?? (data.data || []).length);
       dispatch({ type: 'SET_FIELD', field: 'transformed', value: data.data });
+      dispatch({ type: 'SET_FIELD', field: 'totalCounts', value: { ...(state.totalCounts || {}), transformed: totalRows } });
       dispatch({ type: 'SET_FIELD', field: 'transformSummary', value: data.summary });
       dispatch({ type: 'SET_FIELD', field: 'isTransformedSaved', value: false });
       toast(`Applied ${activeRules.length} transformation rule(s) successfully!`, 'ok');
@@ -1068,7 +1072,8 @@ export function Step7Transform() {
           project_id: state.projectId,
           target_object: state.obj,
           prompt: aiPrompt,
-          fallback_data: (state.cleaned && state.cleaned.length > 0) ? state.cleaned : state.transformed,
+          preview_limit: 15,
+          fallback_data: state.projectId ? undefined : ((state.cleaned && state.cleaned.length > 0) ? state.cleaned : state.transformed),
           mock_cycle: state.activeMock || 'mock-0'
         })
       });
@@ -1115,7 +1120,7 @@ export function Step7Transform() {
         body: JSON.stringify({
           project_id: state.projectId,
           target_object: state.obj,
-          payload: state.transformed,
+          payload: state.projectId ? undefined : state.transformed,
           mock_cycle: state.activeMock || 'mock-0'
         })
       });
@@ -1491,7 +1496,7 @@ export function Step7Transform() {
                         Transformed Data Preview
                       </h3>
                       <p className="text-[10px] text-[var(--text-tertiary)]">
-                        {visibleTables.length} of {allTables.length} target SAP tables displayed ({filteredRows.length} rows) — Click pencil icon on any column to transform on the spot
+                        {visibleTables.length} of {allTables.length} target SAP tables displayed ({outputKeyFilter ? filteredRows.length : Math.max(transformedRows.length, state.totalCounts?.transformed || 0)} rows) — Click pencil icon on any column to transform on the spot
                       </p>
                     </div>
                   </div>
@@ -1532,52 +1537,38 @@ export function Step7Transform() {
                     ) : (
                       visibleTables.map((t: any) => {
                         const { columns: tableCols, rows: tableRows } = getTableDisplayData(t, filteredRows, state.mapping);
-                        const totalPages = Math.max(1, Math.ceil(tableRows.length / 15));
-                        const currentPage = Math.min(tablePages[t.table_name] || 1, totalPages);
-                        const paginatedRows = tableRows.slice((currentPage - 1) * 15, currentPage * 15);
+                        const currentPage = tablePages[t.table_name] || 1;
 
                         return (
-                          <Card key={t.table_name}>
-                            <CardHeader
-                              title={`Transformed: ${t.table_name}`}
-                              subtitle={`${tableRows.length} rows × ${tableCols.length} columns${outputKeyFilter ? ' (filtered)' : ''}`}
-                            >
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                icon={<Download className="w-3 h-3" />}
-                                onClick={() => dl(expCSV(tableRows), `${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_transformed.csv`, 'text/csv')}
-                                className="ml-auto"
-                              >
-                                Export {t.table_name}
-                              </Button>
-                            </CardHeader>
-                            <CardBody className="p-0 overflow-hidden">
-                              <DataTable
-                                rows={paginatedRows}
-                                cols={tableCols}
-                                keyCols={allKeyColumns}
-                                editable={true}
-                                onColumnEdit={(col) => {
-                                  setDynamicModalState({
-                                    isOpen: true,
-                                    tableName: t.table_name,
-                                    allFields: tableCols,
-                                    initialField: col,
-                                    initialValue: ''
-                                  });
-                                }}
-                              />
-                              <TablePaginationFooter
-                                currentPage={currentPage}
-                                totalRows={tableRows.length}
-                                pageSize={15}
-                                onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
-                                isFiltered={!!outputKeyFilter}
-                                accentColor="violet"
-                              />
-                            </CardBody>
-                          </Card>
+                          <ServerDataTableCard
+                            key={t.table_name}
+                            title={`Transformed: ${t.table_name}`}
+                            tableCols={tableCols}
+                            allKeyColumns={allKeyColumns}
+                            fallbackRows={tableRows}
+                            serverTotalCount={state.totalCounts?.transformed || transformedRows.length}
+                            currentPage={currentPage}
+                            onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
+                            endpoint="/api/sap/transform/rows"
+                            exportEndpoint="/api/sap/transform/export-csv"
+                            projectId={state.projectId}
+                            targetObject={state.obj}
+                            mockCycle={state.activeMock || 'mock-0'}
+                            keyFilter={outputKeyFilter}
+                            exportButtonLabel={`Export ${t.table_name}`}
+                            exportFilename={`${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_transformed.csv`}
+                            accentColor="violet"
+                            editable={true}
+                            onColumnEdit={(col) => {
+                              setDynamicModalState({
+                                isOpen: true,
+                                tableName: t.table_name,
+                                allFields: tableCols,
+                                initialField: col,
+                                initialValue: ''
+                              });
+                            }}
+                          />
                         );
                       })
                     )}

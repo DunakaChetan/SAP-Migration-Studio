@@ -518,17 +518,6 @@ def build_detailed_cleanser_summary(summary: CleaningSummary) -> dict[str, Any]:
         "failed_executions_count": failed_exec_count,
     }
 
-    dynamic_fixes_items = [
-        {
-            "row": fix["row"],
-            "field": fix["field"],
-            "old": fix["old"],
-            "new": fix["new"],
-            "rule_code": fix["rule_code"],
-        }
-        for fix in summary.dynamic_fixes
-    ]
-
     val_rule_counts: dict[str, int] = {}
     val_rows_set = set()
     for fix in summary.validation_fixes:
@@ -539,8 +528,7 @@ def build_detailed_cleanser_summary(summary: CleaningSummary) -> dict[str, Any]:
     validation_fixes_summary = {
         "total": len(summary.validation_fixes),
         "rule_wise_counts": val_rule_counts,
-        "affected_rows": sorted(val_rows_set),
-        "items": summary.validation_fixes,
+        "affected_rows_count": len(val_rows_set),
     }
 
     cl_rule_counts: dict[str, int] = {}
@@ -553,8 +541,7 @@ def build_detailed_cleanser_summary(summary: CleaningSummary) -> dict[str, Any]:
     cleanser_fixes_summary = {
         "total": len(summary.cleanser_fixes),
         "rule_wise_counts": cl_rule_counts,
-        "affected_rows": sorted(cl_rows_set),
-        "items": summary.cleanser_fixes,
+        "affected_rows_count": len(cl_rows_set),
     }
 
     overridden_val = [
@@ -581,7 +568,6 @@ def build_detailed_cleanser_summary(summary: CleaningSummary) -> dict[str, Any]:
 
     warnings_summary = {
         "count": len(summary.warnings),
-        "items": summary.warnings,
     }
 
     failures_items = []
@@ -611,7 +597,6 @@ def build_detailed_cleanser_summary(summary: CleaningSummary) -> dict[str, Any]:
         "rows_loaded": summary.rows_loaded,
         "rows_exported": summary.rows_exported,
         "rows_modified_count": len(summary.rows_modified),
-        "rows_modified": sorted(summary.rows_modified),
         "dynamic_fixes_count": len(summary.dynamic_fixes),
         "validation_fixes_count": len(summary.validation_fixes),
         "cleanser_fixes_count": len(summary.cleanser_fixes),
@@ -636,8 +621,7 @@ def build_detailed_cleanser_summary(summary: CleaningSummary) -> dict[str, Any]:
         "run_information": run_info,
         "dynamic_rule_processing": dynamic_rule_processing,
         "dynamic_fixes": {
-            "count": len(dynamic_fixes_items),
-            "items": dynamic_fixes_items,
+            "count": len(summary.dynamic_fixes),
         },
         "validation_fixes": validation_fixes_summary,
         "cleanser_fixes": cleanser_fixes_summary,

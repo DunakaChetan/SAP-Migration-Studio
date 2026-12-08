@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from services.dmc_export_service import (
     generate_dmc_xlsx_bytes,
     generate_dmc_xml_bytes,
+    get_dmc_sheet_rows,
     prepare_dmc_preview,
 )
 
@@ -26,6 +27,7 @@ class DMCPrepareRequest(BaseModel):
     mock_cycle: Optional[str] = "mock-0"
     rows: Optional[List[Dict[str, Any]]] = None
     mappings: Optional[List[Dict[str, Any]]] = None
+    preview_limit: Optional[int] = 15
 
 
 def _parse_json_list(raw: Optional[str]) -> Optional[List[Dict[str, Any]]]:
@@ -48,12 +50,41 @@ async def prepare_dmc(req: DMCPrepareRequest):
             mock_cycle=req.mock_cycle,
             rows_override=req.rows,
             mappings_override=req.mappings,
+            preview_limit=req.preview_limit,
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         logger.exception("Failed to prepare DMC export")
         raise HTTPException(status_code=500, detail=f"Failed to prepare DMC export: {exc}")
+
+
+@router.get("/sheet-rows")
+def get_sheet_rows(
+    project_id: str,
+    target_object: str,
+    sheet_name: str,
+    mock_cycle: Optional[str] = "mock-0",
+    page: int = 1,
+    page_size: int = 15,
+    key_filter: str = "",
+):
+    """Paginate rows of a single DMC migration sheet without transferring all sheets."""
+    try:
+        return get_dmc_sheet_rows(
+            project_id=project_id,
+            target_object=target_object,
+            sheet_name=sheet_name,
+            mock_cycle=mock_cycle,
+            page=page,
+            page_size=page_size,
+            key_filter=key_filter,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        logger.exception("Failed to paginate DMC sheet rows")
+        raise HTTPException(status_code=500, detail=f"Failed to load sheet rows: {exc}")
 
 
 @router.post("/export-xlsx")

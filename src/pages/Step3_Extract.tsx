@@ -4,6 +4,8 @@ import { useMigration, type SourceInstance } from '@/store/migration-store';
 import { useToast } from '@/components/ui/toast';
 import { useLoading } from '@/components/ui/loading-overlay';
 import { dl, expCSV } from '@/lib/utils';
+import { downloadServerCsv } from '@/utils/serverRows';
+import { ServerDataTableCard } from '@/components/shared/ServerDataTableCard';
 import {
   PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button, Badge,
   StatBox, StatsGrid, DataTable, PageHeader, EmptyState
@@ -113,7 +115,6 @@ export function Step3Extract() {
   const navigate = useNavigate();
   const { toast } = useToast();
   const { showLoad, tick, hideLoad } = useLoading();
-  const [rowLimit, setRowLimit] = useState(100);
   const [activeTab, setActiveTab] = useState<'table' | 'barcol' | 'radar'>('table');
   const [edaSearch, setEdaSearch] = useState('');
   const [edaSort, setEdaSort] = useState<'default' | 'null_desc' | 'anomalies_desc' | 'name'>('default');
@@ -149,6 +150,13 @@ export function Step3Extract() {
     }
     return state.extracted || [];
   }, [activeSourceObj, state.extracted]);
+
+  const activeTotalRows = useMemo(() => {
+    if (activeSourceObj) {
+      return Math.max(activeRows.length, activeSourceObj.totalRows || 0);
+    }
+    return Math.max(activeRows.length, state.totalCounts?.extracted || 0);
+  }, [activeSourceObj, activeRows.length, state.totalCounts?.extracted]);
 
   // Active SAP structure tables for currently selected tab
   const activeTables: TableInfo[] = useMemo(() => {
@@ -234,7 +242,10 @@ export function Step3Extract() {
         body: JSON.stringify({
           target_object: objName,
           mappings: state.mapping,
-          raw_data: state.extracted
+          project_id: state.projectId,
+          mock_cycle: state.activeMock || 'mock-0',
+          preview_limit: 15,
+          raw_data: state.projectId ? undefined : state.extracted
         })
       })
         .then(res => res.ok ? res.json() : null)
@@ -276,7 +287,7 @@ export function Step3Extract() {
         body: JSON.stringify({
           project_id: state.projectId,
           target_object: state.obj,
-          payload: state.extracted,
+          payload: state.projectId ? undefined : state.extracted,
           tables: currentTables,
           mock_cycle: state.activeMock || 'mock-0'
         })
@@ -328,8 +339,9 @@ export function Step3Extract() {
           let sourceData = (src.rawData && src.rawData.length > 0)
             ? src.rawData
             : ((src.sampleRecords && src.sampleRecords.length > 0) ? src.sampleRecords : []);
+          let uploadedToCache = false;
 
-          if (src.type === 'ORACLE_EBS' && sourceData.length <= 10) {
+          if (src.type === 'ORACLE_EBS' && sourceData.length <= 15) {
             try {
               const oracleRes = await fetch('/Oracle.xlsx');
               if (oracleRes.ok) {
@@ -337,14 +349,24 @@ export function Step3Extract() {
                 const file = new File([blob], 'Oracle.xlsx');
                 const formData = new FormData();
                 formData.append('file', file);
+                if (state.projectId && numSources === 1) {
+                  formData.append('project_id', state.projectId);
+                  formData.append('target_object', state.obj || 'CUSTOMER');
+                  formData.append('mock_cycle', state.activeMock || 'mock-0');
+                  formData.append('source_id', src.id);
+                  formData.append('preview_limit', '15');
+                }
                 const upRes = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/sap/extract/upload`, { method: 'POST', body: formData });
                 if (upRes.ok) {
                   const upData = await upRes.json();
-                  if (upData.data && upData.data.length > 0) sourceData = upData.data;
+                  if (upData.data && upData.data.length > 0) {
+                    sourceData = upData.data;
+                    if (state.projectId && numSources === 1) uploadedToCache = true;
+                  }
                 }
               }
             } catch { }
-          } else if (src.type === 'INFOR' && sourceData.length <= 10) {
+          } else if (src.type === 'INFOR' && sourceData.length <= 15) {
             try {
               const inforRes = await fetch('/Infor.xlsx');
               if (inforRes.ok) {
@@ -352,22 +374,33 @@ export function Step3Extract() {
                 const file = new File([blob], 'Infor.xlsx');
                 const formData = new FormData();
                 formData.append('file', file);
+                if (state.projectId && numSources === 1) {
+                  formData.append('project_id', state.projectId);
+                  formData.append('target_object', state.obj || 'CUSTOMER');
+                  formData.append('mock_cycle', state.activeMock || 'mock-0');
+                  formData.append('source_id', src.id);
+                  formData.append('preview_limit', '15');
+                }
                 const upRes = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/sap/extract/upload`, { method: 'POST', body: formData });
                 if (upRes.ok) {
                   const upData = await upRes.json();
-                  if (upData.data && upData.data.length > 0) sourceData = upData.data;
+                  if (upData.data && upData.data.length > 0) {
+                    sourceData = upData.data;
+                    if (state.projectId && numSources === 1) uploadedToCache = true;
+                  }
                 }
               }
             } catch { }
           }
 
-          if (!sourceData.length) {
+          if (!sourceData.length && !uploadedToCache) {
             sourceData = (state.obj === 'VENDOR' ? SAMPLE.ORACLE_VENDOR : SAMPLE.ORACLE_CUSTOMER);
           }
 
           const srcMappings = (src.mapping && src.mapping.length > 0) ? src.mapping : state.mapping;
 
           let rows: any[] = [];
+          let sourceTotalRows = sourceData.length;
           let sourceTables: any[] = [];
           let sourceEdaStats: any[] = [];
           let sourceMetrics: any = null;
@@ -381,13 +414,20 @@ export function Step3Extract() {
               body: JSON.stringify({
                 target_object: objName,
                 mappings: srcMappings,
-                raw_data: sourceData
+                project_id: state.projectId || undefined,
+                mock_cycle: state.activeMock || 'mock-0',
+                source_id: src.type === 'EXCEL_CSV' ? '' : src.id,
+                preview_limit: numSources === 1 && state.projectId ? 15 : undefined,
+                raw_data: uploadedToCache || (src.type === 'EXCEL_CSV' && state.projectId && numSources === 1 && (state.totalCounts?.raw || 0) > sourceData.length)
+                  ? null
+                  : sourceData,
               })
             });
 
             if (res.ok) {
               const data = await res.json();
               if (i === 0) firstSourceResponse = data;
+              sourceTotalRows = Number(data.total_rows ?? (data.data || []).length);
               rows = (data.data || []).map((r: any) => ({ ...r, _source_name: src.name }));
               sourceTables = data.tables || [];
               sourceEdaStats = data.eda_stats || [];
@@ -418,6 +458,7 @@ export function Step3Extract() {
           updatedSources[i] = {
             ...src,
             extractedRows: rows,
+            totalRows: sourceTotalRows,
             extractedTables: sourceTables,
             edaStats: sourceEdaStats,
             reportMetrics: sourceMetrics,
@@ -431,6 +472,7 @@ export function Step3Extract() {
           await new Promise(r => setTimeout(r, 250));
         }
 
+        let combinedTotalRows = allRows.length;
         // Profile the combined dataset only when 2+ sources exist; for a single source, reuse its result
         let profileData: any = {};
         if (numSources > 1) {
@@ -441,23 +483,30 @@ export function Step3Extract() {
               body: JSON.stringify({
                 target_object: objName,
                 mappings: state.mapping,
+                project_id: state.projectId || undefined,
+                mock_cycle: state.activeMock || 'mock-0',
+                preview_limit: state.projectId ? 15 : undefined,
                 raw_data: allRows
               })
             });
 
             if (profileRes.ok) {
               profileData = await profileRes.json();
+              combinedTotalRows = Number(profileData.total_rows ?? allRows.length);
             }
           } catch { }
         } else if (firstSourceResponse) {
           profileData = firstSourceResponse;
+          combinedTotalRows = Number(profileData.total_rows ?? allRows.length);
         }
 
         const combinedTables = (profileData.tables && profileData.tables.length > 0)
           ? profileData.tables
           : groupRowsBySAPStructure(allRows, objName, state.mapping);
 
-        tick(numSources, `✓ Unified ${allRows.length} total records across ${combinedTables.length} SAP structure tables`);
+        const previewRowsForState = state.projectId ? allRows.slice(0, 15) : allRows;
+
+        tick(numSources, `✓ Unified ${combinedTotalRows} total records across ${combinedTables.length} SAP structure tables`);
         await new Promise(r => setTimeout(r, 200));
 
         tick(numSources + 1, `✓ Generated Data Quality EDA profiles & AI reports for each source`);
@@ -467,16 +516,20 @@ export function Step3Extract() {
         dispatch({
           type: 'BATCH_UPDATE',
           updates: {
-            selectedSources: updatedSources,
-            extracted: allRows,
+            selectedSources: updatedSources.map((s) => ({
+              ...s,
+              extractedRows: state.projectId ? (s.extractedRows || []).slice(0, 15) : s.extractedRows,
+            })),
+            extracted: previewRowsForState,
             extractedTables: combinedTables,
             edaStats: profileData.eda_stats || [],
             reportMetrics: profileData.summary_metrics || null,
             complianceData: profileData.compliance_data || [],
-            aiReport: profileData.aiAnalysis?.report || profileData.aiAnalysis || null
+            aiReport: profileData.aiAnalysis?.report || profileData.aiAnalysis || null,
+            totalCounts: { ...(state.totalCounts || {}), extracted: combinedTotalRows },
           }
         });
-        toast(`Extracted & staged ${allRows.length} total records across ${updatedSources.length} sources!`, 'ok');
+        toast(`Extracted & staged ${combinedTotalRows} total records across ${updatedSources.length} sources!`, 'ok');
       } catch (err: any) {
         hideLoad();
         toast(err.message, 'err');
@@ -619,6 +672,9 @@ export function Step3Extract() {
           body: JSON.stringify({
             target_object: objName,
             mappings: state.mapping,
+            project_id: state.projectId || undefined,
+            mock_cycle: state.activeMock || 'mock-0',
+            preview_limit: state.projectId ? 15 : undefined,
             raw_data: sourceData
           })
         });
@@ -636,6 +692,7 @@ export function Step3Extract() {
         }
 
         const data = await res.json();
+        const totalExt = Number(data.total_rows ?? (data.data || []).length);
         tick(1, `✓ Applied ${state.mapping.length} target field mappings`);
         tick(2, `✓ Executed format transformations`);
         tick(3, `✓ Analyzed distributions across ${(data.headers || []).length} columns`);
@@ -644,12 +701,13 @@ export function Step3Extract() {
 
         hideLoad();
         dispatch({ type: 'SET_FIELD', field: 'extracted', value: data.data || [] });
+        dispatch({ type: 'SET_FIELD', field: 'totalCounts', value: { ...(state.totalCounts || {}), extracted: totalExt } });
         dispatch({ type: 'SET_FIELD', field: 'extractedTables', value: data.tables || [] });
         dispatch({ type: 'SET_FIELD', field: 'edaStats', value: data.eda_stats || [] });
         dispatch({ type: 'SET_FIELD', field: 'reportMetrics', value: data.summary_metrics || null });
         dispatch({ type: 'SET_FIELD', field: 'complianceData', value: data.compliance_data || [] });
         dispatch({ type: 'SET_FIELD', field: 'aiReport', value: data.aiAnalysis?.report || data.aiAnalysis || null });
-        toast(`Processed ${data.data?.length || 0} records`, 'ok');
+        toast(`Processed ${totalExt} records`, 'ok');
       } catch (err: any) {
         hideLoad();
         toast(err.message, 'err');
@@ -1280,10 +1338,6 @@ export function Step3Extract() {
         {/* Main Column */}
         <GridCol span={12}>
           <PageHeader title="Step 3 — Data Extraction" subtitle="Pull legacy data and validate against Mapping schemas">
-            <div className="flex items-center gap-2 mr-4">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-[var(--text-tertiary)]">Row Limit:</span>
-              <input type="number" value={rowLimit} onChange={(e) => setRowLimit(Number(e.target.value))} className="w-20 rounded-md border border-[var(--border)] bg-[var(--bg-tertiary)] px-2 py-1 text-[11px] text-[var(--text-primary)] outline-none" />
-            </div>
             <Button variant="secondary" icon={<ArrowLeft className="w-3.5 h-3.5" />} onClick={() => navigate('/mapping')}>Back</Button>
             <div title={state.mapping.length === 0 ? "You must complete Step 2 (AI Mapping) before extracting data." : ""}>
               <Button variant="cyan" icon={<RefreshCw className="w-3.5 h-3.5" />} onClick={doExtract} disabled={state.mapping.length === 0}>Run Extraction</Button>
@@ -1312,12 +1366,12 @@ export function Step3Extract() {
               >
                 <Database className="w-3.5 h-3.5" />
                 <span>All Sources (Consolidated)</span>
-                <Badge variant={state.extracted.length > 0 ? "cyan" : "neutral"} className={selectedSourceTab === 'ALL' ? "bg-white/20 text-white border-white/30" : ""}>
-                  {state.extracted.length} rows
+                <Badge variant={activeTotalRows > 0 ? "cyan" : "neutral"} className={selectedSourceTab === 'ALL' ? "bg-white/20 text-white border-white/30" : ""}>
+                  {Math.max(state.extracted.length, state.totalCounts?.extracted || 0)} rows
                 </Badge>
               </button>
               {selectedSources.map((src) => {
-                const rowCount = src.extractedRows?.length || 0;
+                const rowCount = Math.max(src.extractedRows?.length || 0, src.totalRows || 0);
                 const isTabActive = selectedSourceTab === src.id;
                 return (
                   <button
@@ -1342,7 +1396,7 @@ export function Step3Extract() {
           {has && (
             <StatsGrid cols={3}>
               <StatBox
-                value={activeRows.length}
+                value={activeTotalRows}
                 label="Records Extracted"
                 subtitle={`Source rows (${activeSourceTitle})`}
                 color="var(--color-primary-500)"
@@ -1395,7 +1449,7 @@ export function Step3Extract() {
                       <div className="flex items-center gap-3 text-[11px] text-[var(--text-secondary)] mt-1 font-medium">
                         <span className="flex items-center gap-1"><Layers className="w-3.5 h-3.5 text-indigo-500" /> Target Object: <strong className="text-[var(--text-primary)]">{state.obj}</strong></span>
                         <span>•</span>
-                        <span className="flex items-center gap-1"><FileSpreadsheet className="w-3.5 h-3.5 text-teal-500" /> <strong className="text-[var(--text-primary)]">{activeRows.length}</strong> Records Analyzed</span>
+                        <span className="flex items-center gap-1"><FileSpreadsheet className="w-3.5 h-3.5 text-teal-500" /> <strong className="text-[var(--text-primary)]">{activeTotalRows}</strong> Records Analyzed</span>
                         <span>•</span>
                         <span>{reportMetrics.totalFields || edaStats.length} Mapped Fields</span>
                       </div>
@@ -2119,7 +2173,7 @@ export function Step3Extract() {
                 const visibleTables = allTables.filter((t: any) => selectedTables.has(t.table_name));
                 // Collect all key columns across all tables for filtering
                 const allKeyColumns = detectKeyColumns(allTables.flatMap((t: any) => t.columns));
-                const filteredRows = filterRowsByKey(activeRows, keyFilterValue, allKeyColumns).slice(0, rowLimit);
+                const filteredRows = filterRowsByKey(activeRows, keyFilterValue, allKeyColumns);
 
                 return (
                   <div className="space-y-4">
@@ -2134,13 +2188,30 @@ export function Step3Extract() {
                             Extracted Data Preview — {activeSourceTitle}
                           </h3>
                           <p className="text-[10px] text-[var(--text-tertiary)]">
-                            {visibleTables.length} of {allTables.length} target SAP structure tables displayed ({filteredRows.length} rows)
+                            {visibleTables.length} of {allTables.length} target SAP structure tables displayed ({keyFilterValue ? filteredRows.length : Math.max(activeRows.length, state.totalCounts?.extracted || 0)} rows)
                           </p>
                         </div>
                       </div>
 
                       <div className="flex items-center gap-2 ml-auto">
-                        <Button variant="secondary" size="sm" icon={<Download className="w-3 h-3" />} onClick={() => dl(expCSV(activeRows), `${activeSourceTitle.replace(/[\s/]+/g, '_').toLowerCase()}_extracted.csv`, 'text/csv')}>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          icon={<Download className="w-3 h-3" />}
+                          onClick={() =>
+                            downloadServerCsv({
+                              endpoint: '/api/sap/extract/export-csv',
+                              projectId: state.projectId,
+                              targetObject: state.obj,
+                              mockCycle: state.activeMock || 'mock-0',
+                              stage: 'extract',
+                              keyFilter: keyFilterValue,
+                              keyColumns: allKeyColumns,
+                              filename: `${activeSourceTitle.replace(/[\s/]+/g, '_').toLowerCase()}_extracted.csv`,
+                              fallbackRows: activeRows,
+                            })
+                          }
+                        >
                           Export CSV ({activeSourceTitle})
                         </Button>
                         <button
@@ -2180,37 +2251,28 @@ export function Step3Extract() {
                         ) : (
                           visibleTables.map((t: any) => {
                             const { columns: tableCols, rows: tableRows } = getTableDisplayData(t, filteredRows, activeMappings);
-                            const totalPages = Math.max(1, Math.ceil(tableRows.length / 15));
-                            const currentPage = Math.min(tablePages[t.table_name] || 1, totalPages);
-                            const paginatedRows = tableRows.slice((currentPage - 1) * 15, currentPage * 15);
+                            const currentPage = tablePages[t.table_name] || 1;
                             return (
-                              <Card key={t.table_name}>
-                                <CardHeader
-                                  title={`Extracted: ${t.table_name} (${activeSourceTitle})`}
-                                  subtitle={`${tableRows.length} rows × ${tableCols.length} columns${keyFilterValue ? ' (filtered)' : ''}`}
-                                >
-                                  <Button
-                                    variant="secondary"
-                                    size="sm"
-                                    icon={<Download className="w-3 h-3" />}
-                                    onClick={() => dl(expCSV(tableRows), `${activeSourceTitle.replace(/[\s/]+/g, '_').toLowerCase()}_${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_extracted.csv`, 'text/csv')}
-                                    className="ml-auto"
-                                  >
-                                    Export {t.table_name}
-                                  </Button>
-                                </CardHeader>
-                                <CardBody className="p-0 overflow-hidden">
-                                  <DataTable rows={paginatedRows} cols={tableCols} keyCols={allKeyColumns} />
-                                  <TablePaginationFooter
-                                    currentPage={currentPage}
-                                    totalRows={tableRows.length}
-                                    pageSize={15}
-                                    onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
-                                    isFiltered={!!keyFilterValue}
-                                    accentColor="cyan"
-                                  />
-                                </CardBody>
-                              </Card>
+                              <ServerDataTableCard
+                                key={t.table_name}
+                                title={`Extracted: ${t.table_name} (${activeSourceTitle})`}
+                                tableCols={tableCols}
+                                allKeyColumns={allKeyColumns}
+                                fallbackRows={tableRows}
+                                serverTotalCount={state.totalCounts?.extracted || activeRows.length}
+                                currentPage={currentPage}
+                                onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
+                                endpoint="/api/sap/extract/rows"
+                                exportEndpoint="/api/sap/extract/export-csv"
+                                projectId={state.projectId}
+                                targetObject={state.obj}
+                                mockCycle={state.activeMock || 'mock-0'}
+                                stage="extract"
+                                keyFilter={keyFilterValue}
+                                exportButtonLabel={`Export ${t.table_name}`}
+                                exportFilename={`${activeSourceTitle.replace(/[\s/]+/g, '_').toLowerCase()}_${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_extracted.csv`}
+                                accentColor="cyan"
+                              />
                             );
                           })
                         )}

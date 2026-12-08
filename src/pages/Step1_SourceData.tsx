@@ -7,6 +7,7 @@ import { useLoading } from '@/components/ui/loading-overlay';
 import { SAMPLE } from '@/data/sample-data';
 import { OBJS } from '@/data/sap-schemas';
 import { expCSV, dl } from '@/lib/utils';
+import { downloadServerCsv, useServerPaginatedRows } from '@/utils/serverRows';
 import {
   Card, CardHeader, CardBody, Button, Badge, DataTable,
   PageLayout, PageGrid, GridCol, PageHeader, Divider, Select, ConfirmModal, TargetObjectImportModal
@@ -380,6 +381,7 @@ export function Step1SourceData() {
             const file = new File([blob], 'Oracle.xlsx');
             const formData = new FormData();
             formData.append('file', file);
+            formData.append('limit', '10');
             const uploadRes = await fetch(`${getBackendUrl()}/api/sap/extract/upload`, { method: 'POST', body: formData });
             if (uploadRes.ok) {
               const uploadData = await uploadRes.json();
@@ -400,6 +402,7 @@ export function Step1SourceData() {
             const file = new File([blob], 'Infor.xlsx');
             const formData = new FormData();
             formData.append('file', file);
+            formData.append('limit', '10');
             const uploadRes = await fetch(`${getBackendUrl()}/api/sap/extract/upload`, { method: 'POST', body: formData });
             if (uploadRes.ok) {
               const uploadData = await uploadRes.json();
@@ -756,6 +759,12 @@ export function Step1SourceData() {
 
     const formData = new FormData();
     formData.append('file', file);
+    if (state.projectId) {
+      formData.append('project_id', state.projectId);
+      formData.append('target_object', state.obj || 'CUSTOMER');
+      formData.append('mock_cycle', state.activeMock || 'mock-0');
+      formData.append('preview_limit', '15');
+    }
 
     try {
       const res = await fetch(`${getBackendUrl()}/api/sap/extract/upload`, {
@@ -769,6 +778,7 @@ export function Step1SourceData() {
       }
 
       const data = await res.json();
+      const totalRows = Number(data.total_rows ?? (data.data || []).length);
       const sample10 = (data.data || []).slice(0, 10);
       dispatch({
         type: 'BATCH_UPDATE',
@@ -778,7 +788,8 @@ export function Step1SourceData() {
           rawData: sample10,
           uploadedFilesMeta: displayedFiles.map(f => ({ name: f.name, size: f.size })),
           fileSchemas: fileSchemas,
-          joinConfig: joinConfig
+          joinConfig: joinConfig,
+          totalCounts: { ...(state.totalCounts || {}), raw: totalRows },
         }
       });
 
@@ -801,7 +812,7 @@ export function Step1SourceData() {
         addSourceToBasket('EXCEL_CSV', file.name, sample10, data.headers);
       }
 
-      toast(`Successfully loaded ${data.headers.length} columns and ${data.data.length} rows from ${file.name}!`, 'ok');
+      toast(`Successfully loaded ${data.headers.length} columns and ${totalRows} rows from ${file.name}!`, 'ok');
     } catch (err: any) {
       toast(err.message, 'err');
     } finally {
@@ -831,6 +842,12 @@ export function Step1SourceData() {
     const formData = new FormData();
     stagedFiles.forEach(f => formData.append('files', f));
     formData.append('join_config', JSON.stringify(joinConfig));
+    if (state.projectId) {
+      formData.append('project_id', state.projectId);
+      formData.append('target_object', state.obj || 'CUSTOMER');
+      formData.append('mock_cycle', state.activeMock || 'mock-0');
+      formData.append('preview_limit', '15');
+    }
 
     try {
       const res = await fetch(`${getBackendUrl()}/api/sap/extract/upload-merge`, {
@@ -852,13 +869,15 @@ export function Step1SourceData() {
       }
 
       const data = await res.json();
+      const totalRows = Number(data.total_rows ?? (data.data || []).length);
       const sample10 = (data.data || []).slice(0, 10);
       dispatch({
         type: 'BATCH_UPDATE',
         updates: {
           headers: data.headers,
           uploadedData: data.data,
-          rawData: sample10
+          rawData: sample10,
+          totalCounts: { ...(state.totalCounts || {}), raw: totalRows },
         }
       });
 
@@ -882,7 +901,7 @@ export function Step1SourceData() {
         addSourceToBasket('EXCEL_CSV', joinedSourceName, sample10, data.headers);
       }
 
-      toast(`Successfully joined ${displayedFiles.length} files! Loaded ${data.headers.length} columns and ${data.data.length} rows.`, 'ok');
+      toast(`Successfully joined ${displayedFiles.length} files! Loaded ${data.headers.length} columns and ${totalRows} rows.`, 'ok');
     } catch (err: any) {
       toast(err?.message || 'Merge failed', 'err');
     } finally {
@@ -1012,6 +1031,19 @@ export function Step1SourceData() {
   const has = (state.rawData && state.rawData.length > 0) || (state.uploadedData && state.uploadedData.length > 0);
 
   const activeSourceInBasket = selectedSources.find(s => s.type === activeCatalogKey);
+
+  const { rows: paginatedRawRows, totalRows: rawTotalCount } = useServerPaginatedRows({
+    enabled: Boolean(state.projectId && (state.totalCounts?.raw || 0) > (state.rawData?.length || 0)),
+    endpoint: '/api/sap/extract/rows',
+    projectId: state.projectId,
+    targetObject: state.obj || 'CUSTOMER',
+    mockCycle: state.activeMock || 'mock-0',
+    stage: 'source',
+    page: sourceDataPage,
+    pageSize: 15,
+    fallbackRows: state.rawData || [],
+    serverTotalCount: state.totalCounts?.raw || (state.rawData?.length || 0),
+  });
 
   return (
     <PageLayout>
@@ -2133,16 +2165,12 @@ export function Step1SourceData() {
       {/* ========================================================================= */}
       {/* BOTTOM SECTION: Full Source Data Preview Table                            */}
       {/* ========================================================================= */}
-      {has && (() => {
-        const totalPages = Math.max(1, Math.ceil(state.rawData.length / 15));
-        const currentPage = Math.min(sourceDataPage, totalPages);
-        const paginatedRawRows = state.rawData.slice((currentPage - 1) * 15, currentPage * 15);
-        return (
+      {has && (
           <div className="mt-6">
             <Card>
               <CardHeader
                 title="Source Data Preview"
-                subtitle={`${selectedSources.length > 1 ? `${selectedSources.length} Active Sources Ingested` : (selectedSources[0]?.name || state.src)} → ${OBJS[state.obj]?.label || state.obj} | ${state.rawData.length} rows × ${state.headers.length} columns`}
+                subtitle={`${selectedSources.length > 1 ? `${selectedSources.length} Active Sources Ingested` : (selectedSources[0]?.name || state.src)} → ${OBJS[state.obj]?.label || state.obj} | ${rawTotalCount} rows × ${state.headers.length} columns`}
               >
                 <div className="flex items-center gap-2 ml-auto">
                   <Button
@@ -2150,7 +2178,15 @@ export function Step1SourceData() {
                     size="sm"
                     icon={<Download className="w-3.5 h-3.5" />}
                     onClick={() => {
-                      dl(expCSV(state.rawData), 'raw_source_data.csv', 'text/csv');
+                      downloadServerCsv({
+                        endpoint: '/api/sap/extract/export-csv',
+                        projectId: state.projectId,
+                        targetObject: state.obj || 'CUSTOMER',
+                        mockCycle: state.activeMock || 'mock-0',
+                        stage: 'source',
+                        filename: 'raw_source_data.csv',
+                        fallbackRows: state.rawData,
+                      });
                     }}
                   >
                     Export CSV
@@ -2160,8 +2196,8 @@ export function Step1SourceData() {
               <CardBody className="p-0 overflow-hidden">
                 <DataTable rows={paginatedRawRows} cols={state.headers} />
                 <TablePaginationFooter
-                  currentPage={currentPage}
-                  totalRows={state.rawData.length}
+                  currentPage={sourceDataPage}
+                  totalRows={rawTotalCount}
                   pageSize={15}
                   onPageChange={setSourceDataPage}
                   accentColor="indigo"
@@ -2169,8 +2205,7 @@ export function Step1SourceData() {
               </CardBody>
             </Card>
           </div>
-        );
-      })()}
+      )}
 
       {/* ========================================================================= */}
       {/* MODALS: 10 Sample Records Preview Modal (Non-Transparent Solid Background) */}

@@ -145,35 +145,18 @@ def save_tech_doc(req: SaveTechDocRequest):
     object_display = req.object_name or OBJECT_DISPLAY_NAMES.get(req.target_object.upper(), req.target_object)
     source_display = req.source_name or resolved_source_name
 
-    # 1. Gather baseline row counts from Supabase if not provided
-    extracted_rows = fetch_table_rows(client, "extracted_data", req.project_id, obj_id, mock_cycle)
-    harmonized_rows = fetch_table_rows(client, "harmonized_data", req.project_id, obj_id, mock_cycle)
-    cleansed_rows = fetch_table_rows(client, "cleansed_data", req.project_id, obj_id, mock_cycle)
-    transformed_rows = fetch_table_rows(client, "transformed_data", req.project_id, obj_id, mock_cycle)
+    # 1. Gather baseline row counts ONLY for stages not supplied in pipeline_summary
+    ps = req.pipeline_summary or {}
+    ext_cnt = ps["extracted_rows"] if "extracted_rows" in ps and ps["extracted_rows"] is not None else len(fetch_table_rows(client, "extracted_data", req.project_id, obj_id, mock_cycle))
+    harm_cnt = ps["harmonized_rows"] if "harmonized_rows" in ps and ps["harmonized_rows"] is not None else len(fetch_table_rows(client, "harmonized_data", req.project_id, obj_id, mock_cycle))
+    clean_cnt = ps["cleaned_rows"] if "cleaned_rows" in ps and ps["cleaned_rows"] is not None else len(fetch_table_rows(client, "cleansed_data", req.project_id, obj_id, mock_cycle))
+    trans_cnt = ps["transformed_rows"] if "transformed_rows" in ps and ps["transformed_rows"] is not None else len(fetch_table_rows(client, "transformed_data", req.project_id, obj_id, mock_cycle))
+    dmc_cnt = ps.get("dmc_rows", trans_cnt or clean_cnt or harm_cnt or ext_cnt)
 
-    # Fetch validation report
-    val_report_payload = []
-    try:
-        res_val = client.table("validation_report").select("payload").eq("project_id", req.project_id).eq("mock_cycle", mock_cycle)
-        if obj_id:
-            res_val = res_val.eq("object_id", obj_id)
-        res_val_data = res_val.order("created_at", desc=True).limit(1).execute()
-        if res_val_data.data:
-            val_report_payload = res_val_data.data[0].get("payload", [])
-    except Exception as e:
-        logger.debug(f"Could not fetch validation_report: {e}")
-
-    # Counts
-    ext_cnt = req.pipeline_summary.get("extracted_rows", len(extracted_rows)) if req.pipeline_summary else len(extracted_rows)
-    harm_cnt = req.pipeline_summary.get("harmonized_rows", len(harmonized_rows)) if req.pipeline_summary else len(harmonized_rows)
-    clean_cnt = req.pipeline_summary.get("cleaned_rows", len(cleansed_rows)) if req.pipeline_summary else len(cleansed_rows)
-    trans_cnt = req.pipeline_summary.get("transformed_rows", len(transformed_rows)) if req.pipeline_summary else len(transformed_rows)
-    dmc_cnt = req.pipeline_summary.get("dmc_rows", trans_cnt or clean_cnt or harm_cnt or ext_cnt) if req.pipeline_summary else (trans_cnt or clean_cnt or harm_cnt or ext_cnt)
-
-    val_cnt = req.pipeline_summary.get("validated_rows", harm_cnt or ext_cnt) if req.pipeline_summary else (harm_cnt or ext_cnt)
-    val_errors = req.pipeline_summary.get("validation_errors", 0) if req.pipeline_summary else 0
-    val_warns = req.pipeline_summary.get("validation_warns", 0) if req.pipeline_summary else 0
-    val_passed = req.pipeline_summary.get("validation_passed", max(0, val_cnt - val_errors)) if req.pipeline_summary else max(0, val_cnt - val_errors)
+    val_cnt = ps.get("validated_rows", harm_cnt or ext_cnt)
+    val_errors = ps.get("validation_errors", 0)
+    val_warns = ps.get("validation_warns", 0)
+    val_passed = ps.get("validation_passed", max(0, val_cnt - val_errors))
 
     # 2. Compute Step-by-Step Data Change Percentages & Waterfall
     harm_change_pct = round(((harm_cnt - ext_cnt) / (ext_cnt or 1)) * 100, 1) if ext_cnt > 0 else 0.0

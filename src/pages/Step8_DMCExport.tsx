@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useMigration } from '@/store/migration-store';
 import { useToast } from '@/components/ui/toast';
 import { useLoading } from '@/components/ui/loading-overlay';
+import { useServerPaginatedRows } from '@/utils/serverRows';
 import {
   PageLayout,
   PageGrid,
@@ -126,8 +127,9 @@ export function Step8DMCExport() {
           project_id: state.projectId,
           target_object: state.obj,
           mock_cycle: state.activeMock || 'mock-0',
-          rows: sourceRows.length ? sourceRows : null,
+          rows: !state.projectId && sourceRows.length ? sourceRows : null,
           mappings: state.mapping?.length ? state.mapping : null,
+          preview_limit: 15,
         }),
       });
 
@@ -144,9 +146,14 @@ export function Step8DMCExport() {
           data.sheets.some((s) => s.sheet_name === prev) ? prev : data.sheets[0].sheet_name
         );
         dispatch({
-          type: 'SET_FIELD',
-          field: 'dmcRows',
-          value: data.sheets[0].preview_rows || [],
+          type: 'BATCH_UPDATE',
+          updates: {
+            dmcRows: data.sheets[0].preview_rows || [],
+            totalCounts: {
+              ...(state.totalCounts || {}),
+              dmc: data.sheets[0].row_count ?? data.total_export_rows ?? 0,
+            },
+          },
         });
       } else {
         setActiveSheetName('');
@@ -193,7 +200,7 @@ export function Step8DMCExport() {
       if (state.projectId) formData.append('project_id', state.projectId);
       formData.append('target_object', state.obj);
       formData.append('mock_cycle', state.activeMock || 'mock-0');
-      if (sourceRows.length) formData.append('rows', JSON.stringify(sourceRows));
+      if (!state.projectId && sourceRows.length) formData.append('rows', JSON.stringify(sourceRows));
       if (state.mapping?.length) formData.append('mappings', JSON.stringify(state.mapping));
 
       const res = await fetch(`${API_BASE}/api/sap/dmc/export-${format}`, {
@@ -227,6 +234,20 @@ export function Step8DMCExport() {
     prepared?.sheets.find((s) => s.sheet_name === activeSheetName) ||
     prepared?.sheets[0] ||
     null;
+
+  const currentSheetPage = activeSheet ? (sheetPages[activeSheet.sheet_name] || 1) : 1;
+  const { rows: paginatedPreviewRows, totalRows: activeSheetTotalRows } = useServerPaginatedRows({
+    enabled: Boolean(state.projectId && activeSheet && activeSheet.row_count > (activeSheet.preview_rows?.length || 0)),
+    endpoint: '/api/sap/dmc/sheet-rows',
+    projectId: state.projectId,
+    targetObject: state.obj,
+    mockCycle: state.activeMock || 'mock-0',
+    sheetName: activeSheet?.sheet_name || '',
+    page: currentSheetPage,
+    pageSize: 15,
+    fallbackRows: activeSheet?.preview_rows || [],
+    serverTotalCount: activeSheet?.row_count || 0,
+  });
 
   const hasData = Boolean(prepared && prepared.sheets.length > 0);
   const activeCols = activeSheet ? activeSheet.matched_columns.map((c) => c.field) : [];
@@ -546,27 +567,20 @@ export function Step8DMCExport() {
                   })}
                 </div>
 
-                {(() => {
-                  const totalPages = Math.max(1, Math.ceil(activeSheet.preview_rows.length / 15));
-                  const currentPage = Math.min(sheetPages[activeSheet.sheet_name] || 1, totalPages);
-                  const paginatedPreviewRows = activeSheet.preview_rows.slice((currentPage - 1) * 15, currentPage * 15);
-                  return (
-                    <div className="rounded-xl border border-[var(--border)] overflow-hidden">
-                      <DataTable
-                        rows={paginatedPreviewRows}
-                        cols={activeCols}
-                        keyCols={activeKeyCols}
-                      />
-                      <TablePaginationFooter
-                        currentPage={currentPage}
-                        totalRows={activeSheet.preview_rows.length}
-                        pageSize={15}
-                        onPageChange={(newPage) => setSheetPages(prev => ({ ...prev, [activeSheet.sheet_name]: newPage }))}
-                        accentColor="teal"
-                      />
-                    </div>
-                  );
-                })()}
+                <div className="rounded-xl border border-[var(--border)] overflow-hidden">
+                  <DataTable
+                    rows={paginatedPreviewRows}
+                    cols={activeCols}
+                    keyCols={activeKeyCols}
+                  />
+                  <TablePaginationFooter
+                    currentPage={currentSheetPage}
+                    totalRows={activeSheetTotalRows}
+                    pageSize={15}
+                    onPageChange={(newPage) => setSheetPages(prev => ({ ...prev, [activeSheet.sheet_name]: newPage }))}
+                    accentColor="teal"
+                  />
+                </div>
               </div>
             ) : (
               <EmptyState

@@ -98,13 +98,13 @@ export function Step9TechDocs() {
     SOURCE_DISPLAY_NAMES[sourceSystem.toUpperCase()] ||
     sourceSystem;
 
-  // Step Row Counts
-  const extractedCount = state.extracted?.length || persistedReport?.pipeline_summary?.extracted_rows || 1250;
-  const harmonizedCount = state.harmonized?.length || persistedReport?.pipeline_summary?.harmonized_rows || (state.cleaned?.length || 1008);
-  const validatedCount = state.validated?.length || harmonizedCount;
-  const cleanedCount = state.cleaned?.length || persistedReport?.pipeline_summary?.cleaned_rows || harmonizedCount;
-  const transformedCount = state.transformed?.length || persistedReport?.pipeline_summary?.transformed_rows || cleanedCount;
-  const dmcCount = state.dmcRows?.length || persistedReport?.pipeline_summary?.dmc_rows || transformedCount;
+  // Step Row Counts (prefer accurate full totalCounts over preview slice length)
+  const extractedCount = state.totalCounts?.extracted || state.extracted?.length || persistedReport?.pipeline_summary?.extracted_rows || 1250;
+  const harmonizedCount = state.totalCounts?.harmonized || state.harmonized?.length || persistedReport?.pipeline_summary?.harmonized_rows || (state.totalCounts?.cleaned || state.cleaned?.length || 1008);
+  const validatedCount = state.totalCounts?.validated || state.validated?.length || harmonizedCount;
+  const cleanedCount = state.totalCounts?.cleaned || state.cleaned?.length || persistedReport?.pipeline_summary?.cleaned_rows || harmonizedCount;
+  const transformedCount = state.totalCounts?.transformed || state.transformed?.length || persistedReport?.pipeline_summary?.transformed_rows || cleanedCount;
+  const dmcCount = state.totalCounts?.dmc || state.dmcRows?.length || persistedReport?.pipeline_summary?.dmc_rows || transformedCount;
 
   // Step Sub-metrics
   const valErrors = state.stats?.errors || (state.validated ? state.validated.filter(v => v.st === 'ERROR').length : 0);
@@ -164,24 +164,32 @@ export function Step9TechDocs() {
           mapping: state.mapping || [],
           extraction: {
             tables: state.extractedTables || [],
-            sample_rows: (state.extracted || []).slice(0, 30),
+            sample_rows: (state.extracted || []).slice(0, 15),
             total_extracted: extractedCount,
-            eda_stats: state.edaStats || [],
+            eda_stats: (state.edaStats || []).map(({ failing_records, ...rest }: any) => rest),
             report_metrics: state.reportMetrics || null,
           },
           harmonization: {
             dedup_count: Math.max(0, extractedCount - harmonizedCount),
             total_harmonized: harmonizedCount,
-            sample_rows: (state.harmonized || []).slice(0, 30),
+            sample_rows: (state.harmonized || []).slice(0, 15),
           },
           validation: {
-            rules: state.validationReport || [],
+            rules: (state.validationReport || []).map(({ failures, ...rest }: any) => rest),
             errors: valErrors,
             warns: valWarns,
             passed: valPassed,
           },
           cleansing: {
-            summary: state.cleansingSummary || {},
+            summary: state.cleansingSummary
+              ? {
+                  overall_status: state.cleansingSummary.overall_status,
+                  rows_loaded: state.cleansingSummary.rows_loaded,
+                  rows_exported: state.cleansingSummary.rows_exported,
+                  rows_modified_count: state.cleansingSummary.rows_modified_count,
+                  rules_applied: state.cleansingSummary.rules_applied,
+                }
+              : {},
             dynamic_rules: state.dynamicRules || [],
             rows_modified: clModified,
             sample_fixes: [
@@ -191,14 +199,23 @@ export function Step9TechDocs() {
             ].slice(0, 40),
           },
           transformation: {
-            summary: state.transformSummary || {},
+            summary: state.transformSummary
+              ? {
+                  rows_loaded: state.transformSummary.rows_loaded,
+                  rows_modified: state.transformSummary.rows_modified,
+                  total_modifications: state.transformSummary.total_modifications,
+                  mapping_rules_parsed: state.transformSummary.mapping_rules_parsed,
+                  table_breakdowns: state.transformSummary.table_breakdowns,
+                  ai_rules: state.transformSummary.ai_rules,
+                }
+              : {},
             audit_log: (state.transformSummary?.audit_log || []).slice(0, 40),
             total_modifications: trReplacements,
             rows_modified: trModified,
           },
           dmc: {
             total_rows: dmcCount,
-            sample_rows: (state.dmcRows || state.transformed || []).slice(0, 30),
+            sample_rows: (state.dmcRows || state.transformed || []).slice(0, 15),
           }
         }
       };

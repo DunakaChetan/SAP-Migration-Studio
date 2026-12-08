@@ -131,25 +131,21 @@ export function DynamicTransformModal({
         suffix: selectedPreset === 'suffix' ? presetParam : undefined,
       };
     } else {
-      // AI Mode: Call LLM API to get real Python code
+      // AI Mode: Generate ONLY Python script using schema columns (zero full-dataset upload)
       setIsGeneratingAI(true);
       let realPythonScript = '';
       try {
-        if (projectId) {
-          const res = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/sap/transform/ai-apply-mappings`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              project_id: projectId,
-              target_object: targetObject || '',
-              prompt: `For column/field "${selectedField}": ${aiPrompt.trim()}`,
-              fallback_data: currentRows && currentRows.length > 0 ? currentRows : undefined,
-            }),
-          });
-          if (res.ok) {
-            const data = await res.json();
-            realPythonScript = data.python_code || data.ai_rules?.[0]?.Target_Data || data.summary?.ai_rules?.[0]?.Target_Data || '';
-          }
+        const res = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/sap/transform/generate-ai-script`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: `For column/field "${selectedField}": ${aiPrompt.trim()}`,
+            columns: allFields && allFields.length > 0 ? allFields : [selectedField],
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          realPythonScript = data.python_code || '';
         }
       } catch (err) {
         console.error('Failed to generate AI python script from LLM:', err);

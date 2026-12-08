@@ -1,6 +1,7 @@
 import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -12,6 +13,9 @@ logging.getLogger("uvicorn.access").disabled = True
 from services.supabase_client import supabase_service
 
 app = FastAPI(title="SAP Migration Studio Backend")
+
+# Compress large JSON/CSV responses (> 1 KB) to reduce network transfer size
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # Allow localhost and 127.0.0.1 on common development ports
 app.add_middleware(

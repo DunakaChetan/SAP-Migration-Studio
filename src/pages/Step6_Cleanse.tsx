@@ -5,6 +5,8 @@ import { useMigration } from '@/store/migration-store';
 import { useToast } from '@/components/ui/toast';
 import { useLoading } from '@/components/ui/loading-overlay';
 import { dl, expCSV } from '@/lib/utils';
+import { downloadServerCsv } from '@/utils/serverRows';
+import { ServerDataTableCard } from '@/components/shared/ServerDataTableCard';
 import {
   PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button,
   StatBox, StatsGrid, DataTable, InfoBox, EmptyState, PageHeader,
@@ -78,6 +80,8 @@ interface WarningItem {
   field: string;
   reason: string;
   message: string;
+  current_value?: string;
+  primary_key?: string;
 }
 
 interface CleanserSummary {
@@ -575,6 +579,8 @@ export function Step6Cleanse() {
         field: w.field || 'GENERAL',
         reason: w.reason || w.message || 'Requires manual verification',
         message: w.message || w.reason || 'Requires manual verification',
+        current_value: w.current_value,
+        primary_key: w.primary_key,
       } as WarningItem;
     });
   }, [rawWarnings]);
@@ -582,7 +588,18 @@ export function Step6Cleanse() {
   const downloadWarnings = () => {
     if (!warningList.length) return;
 
-    // Map of row index to warning issues
+    if (state.projectId) {
+      downloadServerCsv({
+        endpoint: '/api/sap/cleanser/export-warnings-csv',
+        projectId: state.projectId,
+        targetObject: state.obj,
+        mockCycle: state.activeMock || 'mock-0',
+        filename: 'warnings_records.csv',
+      });
+      return;
+    }
+
+    // Local fallback when not tied to a project
     const warningMap = new Map<number, string[]>();
     warningList.forEach(w => {
       const idx = w.row - 1;
@@ -865,7 +882,7 @@ export function Step6Cleanse() {
         yPos += 7;
 
         doc.setFont('helvetica', 'normal');
-        allAuditItems.forEach((item, fIdx) => {
+        allAuditItems.slice(0, 200).forEach((item, fIdx) => {
           if (yPos > 275) {
             doc.addPage();
             yPos = 20;
@@ -920,7 +937,7 @@ export function Step6Cleanse() {
     }
   };
 
-  const applyManualFixes = () => {
+  const applyManualFixes = async () => {
     if (!summary) return;
 
     let newCleanedRows = [...cleanedRows];
@@ -933,29 +950,76 @@ export function Step6Cleanse() {
     }
 
     const appliedSet = new Set<string>();
-    const loggedFixes = new Set<string>();
 
-    fixesApplied.forEach(([key, fixValue]) => {
-      const [rowStr, field, ruleCode] = key.split('::');
-      const rowIndex = parseInt(rowStr, 10) - 1;
-      if (isNaN(rowIndex) || rowIndex < 0 || rowIndex >= newCleanedRows.length) return;
+    if (state.projectId && source === 'harmonized') {
+      try {
+        showLoad('Applying Manual Fixes...', 'Updating full dataset on server');
+        const payloadFixes = fixesApplied
+          .map(([key, fixValue]) => {
+            const [rowStr, field, ruleCode] = key.split('::');
+            const rowNum = parseInt(rowStr, 10);
+            if (isNaN(rowNum) || rowNum < 1) return null;
+            appliedSet.add(key);
+            return {
+              row: rowNum,
+              field,
+              value: fixValue,
+              rule_code: ruleCode || 'MANUAL_OVERRIDE',
+            };
+          })
+          .filter(Boolean);
 
-      const oldVal = newCleanedRows[rowIndex][field] || "";
-      newCleanedRows[rowIndex] = { ...newCleanedRows[rowIndex], [field]: fixValue };
-
-      const logKey = `${rowIndex}_${field}`;
-      if (!loggedFixes.has(logKey)) {
-        manualFixesList.push({
-          rule_code: 'MANUAL_OVERRIDE',
-          row: rowIndex + 1,
-          field: field,
-          old: String(oldVal),
-          new: fixValue
+        const res = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/sap/cleanser/apply-manual-fixes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            project_id: state.projectId,
+            target_object: state.obj,
+            fixes: payloadFixes,
+            mock_cycle: state.activeMock || 'mock-0',
+            preview_limit: 15,
+          }),
         });
-        loggedFixes.add(logKey);
+        const resData = await res.json();
+        hideLoad();
+        if (!res.ok || !resData.success) {
+          throw new Error(resData.detail || 'Failed to apply manual fixes');
+        }
+        if (Array.isArray(resData.cleaned)) {
+          newCleanedRows = resData.cleaned;
+        }
+        if (Array.isArray(resData.manual_fix_items)) {
+          manualFixesList = [...manualFixesList, ...resData.manual_fix_items];
+        }
+      } catch (err: any) {
+        hideLoad();
+        toast(err.message || 'Failed to apply manual fixes', 'err');
+        return;
       }
-      appliedSet.add(key);
-    });
+    } else {
+      const loggedFixes = new Set<string>();
+      fixesApplied.forEach(([key, fixValue]) => {
+        const [rowStr, field] = key.split('::');
+        const rowIndex = parseInt(rowStr, 10) - 1;
+        if (isNaN(rowIndex) || rowIndex < 0 || rowIndex >= newCleanedRows.length) return;
+
+        const oldVal = newCleanedRows[rowIndex][field] || "";
+        newCleanedRows[rowIndex] = { ...newCleanedRows[rowIndex], [field]: fixValue };
+
+        const logKey = `${rowIndex}_${field}`;
+        if (!loggedFixes.has(logKey)) {
+          manualFixesList.push({
+            rule_code: 'MANUAL_OVERRIDE',
+            row: rowIndex + 1,
+            field: field,
+            old: String(oldVal),
+            new: fixValue
+          });
+          loggedFixes.add(logKey);
+        }
+        appliedSet.add(key);
+      });
+    }
 
     const newWarnings = rawWarnings.filter((w: any) => {
       if (typeof w === 'string') return true;
@@ -1016,7 +1080,8 @@ export function Step6Cleanse() {
               description: r.description,
               enabled: r.enabled
             })),
-            mock_cycle: state.activeMock || 'mock-0'
+            mock_cycle: state.activeMock || 'mock-0',
+            preview_limit: 15,
           })
         });
       } else {
@@ -1039,6 +1104,7 @@ export function Step6Cleanse() {
       if (!res.ok || !data.success) throw new Error(data.detail || 'Cleanser failed');
 
       const fixesCount = (data.summary?.dynamic_fixes?.count || 0) + (data.summary?.validation_fixes?.count || 0) + (data.summary?.cleanser_fixes?.count || 0);
+      const totalCleaned = Number(data.total_rows ?? data.summary?.rows_exported ?? (data.cleaned || []).length);
 
       dispatch({
         type: 'BATCH_UPDATE',
@@ -1047,11 +1113,12 @@ export function Step6Cleanse() {
           cleansingSummary: data.summary || null,
           isCleansedSaved: false,
           stats: { ...(state.stats || {}), fixes: fixesCount },
+          totalCounts: { ...(state.totalCounts || {}), cleaned: totalCleaned },
         },
       });
 
       hideLoad();
-      toast(`Cleansed ${data.cleaned.length} records · ${fixesCount} auto-fixes applied`, 'ok');
+      toast(`Cleansed ${totalCleaned} records · ${fixesCount} auto-fixes applied`, 'ok');
     } catch (err: any) {
       hideLoad();
       toast(err.message || 'Cleanser failed', 'err');
@@ -1138,7 +1205,7 @@ export function Step6Cleanse() {
         body: JSON.stringify({
           project_id: state.projectId,
           target_object: state.obj,
-          payload: state.cleaned,
+          payload: state.projectId ? undefined : state.cleaned,
           mock_cycle: state.activeMock || 'mock-0'
         })
       });
@@ -1985,29 +2052,36 @@ export function Step6Cleanse() {
               )}
 
               {warningList.length ? (
-                <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)] p-3 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 max-h-64 overflow-y-auto">
-                  {warningList.map((warning, i) => {
-                    const isMasterData = /email|smtp|kunnr|lifnr|name|tax|iban/i.test(warning.field) || (warning as any).is_master_data_safeguard;
-                    return (
-                      <div key={i} className="p-2.5 rounded-lg bg-[var(--bg-primary)] border border-amber-200 dark:border-amber-900/50 flex flex-col gap-1 text-[11px] font-mono">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="font-bold text-amber-700 dark:text-amber-400 truncate">{warning.rule_code}</span>
-                            {isMasterData && (
-                              <span className="text-[8.5px] font-bold px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 shrink-0">
-                                🛡️ Master Data
-                              </span>
-                            )}
+                <div className="space-y-2">
+                  <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)] p-3 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 max-h-64 overflow-y-auto">
+                    {warningList.slice(0, 150).map((warning, i) => {
+                      const isMasterData = /email|smtp|kunnr|lifnr|name|tax|iban/i.test(warning.field) || (warning as any).is_master_data_safeguard;
+                      return (
+                        <div key={i} className="p-2.5 rounded-lg bg-[var(--bg-primary)] border border-amber-200 dark:border-amber-900/50 flex flex-col gap-1 text-[11px] font-mono">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-bold text-amber-700 dark:text-amber-400 truncate">{warning.rule_code}</span>
+                              {isMasterData && (
+                                <span className="text-[8.5px] font-bold px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 border border-amber-300 dark:border-amber-700 shrink-0">
+                                  🛡️ Master Data
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 shrink-0">Row #{warning.row}</span>
                           </div>
-                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 shrink-0">Row #{warning.row}</span>
+                          <div className="text-[10px] text-[var(--text-tertiary)]">
+                            Field: <strong className="text-[var(--text-primary)]">{warning.field}</strong>
+                          </div>
+                          <div className="text-[10px] text-amber-600 dark:text-amber-500 mt-0.5">{warning.reason || warning.message}</div>
                         </div>
-                        <div className="text-[10px] text-[var(--text-tertiary)]">
-                          Field: <strong className="text-[var(--text-primary)]">{warning.field}</strong>
-                        </div>
-                        <div className="text-[10px] text-amber-600 dark:text-amber-500 mt-0.5">{warning.reason || warning.message}</div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
+                  {warningList.length > 150 && (
+                    <div className="text-[11px] text-[var(--text-tertiary)] px-1">
+                      Showing first 150 of {warningList.length} warning items. Click <strong>Fix Warnings</strong> to view & remediate all items by field, or <strong>Download Warning Records</strong> for the complete CSV.
+                    </div>
+                  )}
                 </div>
               ) : (
                 <InfoBox variant="success">All rules evaluated cleanly without manual review warnings.</InfoBox>
@@ -2215,13 +2289,29 @@ export function Step6Cleanse() {
                       Cleansed Data Preview
                     </h3>
                     <p className="text-[10px] text-[var(--text-tertiary)]">
-                      {visibleTables.length} of {allTables.length} target SAP tables displayed ({filteredRows.length} rows)
+                      {visibleTables.length} of {allTables.length} target SAP tables displayed ({cleanseKeyFilter ? filteredRows.length : Math.max(cleanedRows.length, state.totalCounts?.cleaned || 0)} rows)
                     </p>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-2 ml-auto">
-                  <Button variant="secondary" size="sm" icon={<Download className="w-3 h-3" />} onClick={() => dl(expCSV(cleanedRows), 'cleaned.csv', 'text/csv')}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Download className="w-3 h-3" />}
+                    onClick={() =>
+                      downloadServerCsv({
+                        endpoint: '/api/sap/cleanser/export-csv',
+                        projectId: state.projectId,
+                        targetObject: state.obj,
+                        mockCycle: state.activeMock || 'mock-0',
+                        keyFilter: cleanseKeyFilter,
+                        keyColumns: allKeyColumns,
+                        filename: 'cleaned.csv',
+                        fallbackRows: cleanedRows,
+                      })
+                    }
+                  >
                     Export All CSV
                   </Button>
                   <button
@@ -2261,37 +2351,27 @@ export function Step6Cleanse() {
                   ) : (
                     visibleTables.map((t: any) => {
                       const { columns: tableCols, rows: tableRows } = getTableDisplayData(t, filteredRows, state.mapping);
-                      const totalPages = Math.max(1, Math.ceil(tableRows.length / 15));
-                      const currentPage = Math.min(tablePages[t.table_name] || 1, totalPages);
-                      const paginatedRows = tableRows.slice((currentPage - 1) * 15, currentPage * 15);
+                      const currentPage = tablePages[t.table_name] || 1;
                       return (
-                        <Card key={t.table_name}>
-                          <CardHeader
-                            title={`Cleansed: ${t.table_name}`}
-                            subtitle={`${tableRows.length} rows × ${tableCols.length} columns${cleanseKeyFilter ? ' (filtered)' : ''}`}
-                          >
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              icon={<Download className="w-3 h-3" />}
-                              onClick={() => dl(expCSV(tableRows), `${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_cleansed.csv`, 'text/csv')}
-                              className="ml-auto"
-                            >
-                              Export {t.table_name}
-                            </Button>
-                          </CardHeader>
-                          <CardBody className="p-0 overflow-hidden">
-                            <DataTable rows={paginatedRows} cols={tableCols} keyCols={allKeyColumns} />
-                            <TablePaginationFooter
-                              currentPage={currentPage}
-                              totalRows={tableRows.length}
-                              pageSize={15}
-                              onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
-                              isFiltered={!!cleanseKeyFilter}
-                              accentColor="violet"
-                            />
-                          </CardBody>
-                        </Card>
+                        <ServerDataTableCard
+                          key={t.table_name}
+                          title={`Cleansed: ${t.table_name}`}
+                          tableCols={tableCols}
+                          allKeyColumns={allKeyColumns}
+                          fallbackRows={tableRows}
+                          serverTotalCount={state.totalCounts?.cleaned || cleanedRows.length}
+                          currentPage={currentPage}
+                          onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
+                          endpoint="/api/sap/cleanser/rows"
+                          exportEndpoint="/api/sap/cleanser/export-csv"
+                          projectId={state.projectId}
+                          targetObject={state.obj}
+                          mockCycle={state.activeMock || 'mock-0'}
+                          keyFilter={cleanseKeyFilter}
+                          exportButtonLabel={`Export ${t.table_name}`}
+                          exportFilename={`${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_cleansed.csv`}
+                          accentColor="violet"
+                        />
                       );
                     })
                   )}
@@ -2342,8 +2422,8 @@ export function Step6Cleanse() {
           if (modalSearch.trim()) {
             const q = modalSearch.toLowerCase().trim();
             const rowIndex = warning.row - 1;
-            const currentVal = (cleanedRows[rowIndex] && cleanedRows[rowIndex][warning.field]) ? String(cleanedRows[rowIndex][warning.field]).toLowerCase() : '';
-            const pkVal = (cleanedRows[rowIndex] && (cleanedRows[rowIndex].KUNNR || cleanedRows[rowIndex].LIFNR || cleanedRows[rowIndex].MATNR || cleanedRows[rowIndex].CUSTOMER_ID)) ? String(cleanedRows[rowIndex].KUNNR || cleanedRows[rowIndex].LIFNR || cleanedRows[rowIndex].MATNR || cleanedRows[rowIndex].CUSTOMER_ID).toLowerCase() : '';
+            const currentVal = (warning.current_value ?? (cleanedRows[rowIndex] && cleanedRows[rowIndex][warning.field]) ?? '').toLowerCase();
+            const pkVal = (warning.primary_key ?? (cleanedRows[rowIndex] && (cleanedRows[rowIndex].KUNNR || cleanedRows[rowIndex].LIFNR || cleanedRows[rowIndex].MATNR || cleanedRows[rowIndex].CUSTOMER_ID)) ?? '').toLowerCase();
             const fixedVal = (manualFixValues[key] || '').toLowerCase();
 
             const fieldMatch = (warning.field || '').toLowerCase().includes(q);
@@ -2629,17 +2709,17 @@ export function Step6Cleanse() {
                               </span>
                             </div>
                           )}
-                          {items.map((warning, i) => {
+                          {items.map((warning) => {
                             const key = `${warning.row}::${warning.field}::${warning.rule_code}`;
                             const val = manualFixValues[key] ?? "";
                             const rowIndex = warning.row - 1;
-                            const currentVal = (cleanedRows[rowIndex] && cleanedRows[rowIndex][warning.field]) ?? '';
+                            const currentVal = warning.current_value ?? ((cleanedRows[rowIndex] && cleanedRows[rowIndex][warning.field]) ?? '');
                             const isFixed = val.trim() !== '';
 
                             // Primary key preview
-                            const pkVal = cleanedRows[rowIndex]
+                            const pkVal = warning.primary_key || (cleanedRows[rowIndex]
                               ? (cleanedRows[rowIndex].KUNNR || cleanedRows[rowIndex].LIFNR || cleanedRows[rowIndex].MATNR || cleanedRows[rowIndex].CUSTOMER_ID || '')
-                              : '';
+                              : '');
 
                             return (
                               <div

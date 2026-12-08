@@ -11,6 +11,14 @@ import pandas as pd
 from services.supabase_client import supabase_service
 from services.cleanser_dynamic_rules import save_rules, normalize_dynamic_rule
 from services.dynamic_guardrails import validate_validation_condition_ast
+from services.dataset_store import (
+    cache_stage_dataset,
+    get_cached,
+    load_stage_dataset,
+    resolve_object_id,
+    set_cached,
+    stream_csv_response,
+)
 from agents.validation_agent import ValidationAgent, gen_customer_rows, OBJS, RULES
 
 logger = logging.getLogger(__name__)
@@ -26,6 +34,7 @@ class ValidateFlowRequest(BaseModel):
     dynamic_rules: Optional[List[Dict[str, Any]]] = None
     selected_rules: Optional[List[str]] = None
     mock_cycle: Optional[str] = "mock-0"
+    preview_limit: Optional[int] = None
 
 class GenerateRulesRequest(BaseModel):
     prompts: List[str]
@@ -179,29 +188,103 @@ Output MUST be a JSON object with key "rules" containing a list of rule objects:
         logger.exception("Failed to generate dynamic rules via LLM")
         raise HTTPException(500, f"Failed to generate dynamic rules: {str(e)}")
 
+def _strip_validated_rows(validated: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Strip embedded full `row` dict from each validation result to cut payload & RAM size."""
+    slim: List[Dict[str, Any]] = []
+    for v in validated:
+        if not isinstance(v, dict):
+            continue
+        slim.append({
+            "idx": v.get("idx"),
+            "primary_key": v.get("primary_key", ""),
+            "errs": v.get("errs", []),
+            "warns": v.get("warns", []),
+            "st": v.get("st", "PASS"),
+        })
+    return slim
+
+
+def _build_error_report(
+    slim_validated: List[Dict[str, Any]],
+    report_meta: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Build flat Cleanser-compatible error/warning issue list from validation results."""
+    std_rules = {
+        "REQUIRED_FIELDS", "FIELD_LENGTH", "COUNTRY_ISO",
+        "CURRENCY_ISO", "NUMERIC_ID", "EMAIL_FORMAT", "DATE_FORMAT",
+    }
+    fail_val_map: Dict[tuple, str] = {}
+    for rm in report_meta or []:
+        r_key = str(rm.get("rule") or "")
+        for f_item in rm.get("failures", []) or []:
+            fail_val_map[(r_key, f_item.get("idx"), f_item.get("field"))] = str(f_item.get("value") or "")
+
+    error_report: List[Dict[str, Any]] = []
+    for v in slim_validated:
+        pk_val = str(v.get("primary_key") or f"Row #{int(v.get('idx') or 0) + 1}")
+        row_num = int(v.get("idx") or 0) + 1
+        for iss in (v.get("errs") or []) + (v.get("warns") or []):
+            r_code = str(iss.get("rule") or "")
+            is_dyn = r_code.startswith("DYNAMIC_") or (r_code not in std_rules)
+            inv_val = fail_val_map.get((r_code, v.get("idx"), iss.get("f")), "")
+            error_report.append({
+                "rule_code": r_code,
+                "rule_type": "Dynamic AI Rule" if is_dyn else "Standard SAP Rule",
+                "row_number": row_num,
+                "primary_key_value": pk_val,
+                "field_name": iss.get("f"),
+                "severity": iss.get("sev"),
+                "reason": iss.get("m"),
+                "invalid_value": inv_val,
+            })
+    return error_report
+
+
+def _filter_validated_items(
+    validated: List[Dict[str, Any]],
+    status_filter: str = "ALL",
+    key_filter: str = "",
+    rule_filter: str = "",
+) -> List[Dict[str, Any]]:
+    st_f = (status_filter or "ALL").strip().upper()
+    rule_f = (rule_filter or "").strip().upper()
+    key_q = (key_filter or "").strip().lower()
+    out: List[Dict[str, Any]] = []
+    for v in validated:
+        if st_f != "ALL" and str(v.get("st", "")).upper() != st_f:
+            continue
+        if rule_f:
+            all_issues = (v.get("errs") or []) + (v.get("warns") or [])
+            if not any(str(iss.get("rule", "")).upper() == rule_f for iss in all_issues):
+                continue
+        if key_q:
+            pk = str(v.get("primary_key", "")).lower()
+            idx_s = str((v.get("idx") or 0) + 1)
+            msg_blob = " ".join(str(i.get("m", "")) + " " + str(i.get("f", "")) for i in (v.get("errs") or []) + (v.get("warns") or [])).lower()
+            if key_q not in pk and key_q not in idx_s and key_q not in msg_blob:
+                continue
+        out.append(v)
+    return out
+
+
 @router.post("/validate/flow")
 def validate_flow(req: ValidateFlowRequest):
     try:
         client = supabase_service.get_client()
-
-        # Get object_id
-        res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-        if not res_obj.data:
-            raise HTTPException(400, f"SAP object '{req.target_object}' not found")
-        object_id = res_obj.data[0]["id"]
-
-        # Fetch Harmonized Data from DB
-        # Order by created_at desc, limit 1 to get the most recent harmonization result
         mock_cycle = req.mock_cycle or "mock-0"
-        res_data = client.table("harmonized_data").select("payload").eq("project_id", req.project_id).eq("object_id", object_id).eq("mock_cycle", mock_cycle).order("created_at", desc=True).limit(1).execute()
-        if not res_data.data:
-            raise HTTPException(400, "No harmonized data found for this project and object in the database.")
-        
-        harmonized_payload = res_data.data[0]["payload"]
-        if isinstance(harmonized_payload, dict) and "rows" in harmonized_payload:
-            harmonized_payload = harmonized_payload["rows"]
+
+        # Fetch Harmonized Data (cache-first, fallback to DB)
+        harmonized_bundle = load_stage_dataset(
+            client,
+            stage="harmonize",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=mock_cycle,
+            prefer_cache=True,
+        )
+        harmonized_payload = harmonized_bundle.get("rows", [])
         if not harmonized_payload:
-            raise HTTPException(400, "Harmonized data payload is empty.")
+            raise HTTPException(400, "No harmonized data found for this project and object in the database.")
 
         # Compile custom AI rule prompts if provided
         dynamic_rules = list(req.dynamic_rules) if req.dynamic_rules else []
@@ -218,10 +301,49 @@ def validate_flow(req: ValidateFlowRequest):
 
         logger.debug("validate_flow selected_rules=%s", req.selected_rules)
         result = agent.run_validation(req.target_object.upper(), harmonized_payload, dynamic_rules, req.selected_rules)
-        result["dynamic_rules"] = normalized_rules
-        # Echo what the server received for debugging client selection
-        result["selected_rules_received"] = req.selected_rules
-        return result
+
+        full_validated = result.get("validated", [])
+        slim_validated = _strip_validated_rows(full_validated)
+        error_report = _build_error_report(slim_validated, result.get("report", []))
+
+        # Cache row-level validation results separately from flat error_report (used by Cleanser)
+        cache_stage_dataset(
+            stage="validate_rows",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=mock_cycle,
+            rows=slim_validated,
+            meta={
+                "report": result.get("report", []),
+                "stats": result.get("stats", {}),
+                "dynamic_rules": normalized_rules,
+                "applied_standard_rules": result.get("applied_standard_rules", []),
+            },
+        )
+        cache_stage_dataset(
+            stage="validate",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=mock_cycle,
+            rows=error_report,
+        )
+        set_cached(f"validate_source|{req.project_id}|{req.target_object.upper()}|{mock_cycle}", harmonized_payload)
+
+        out_validated = (
+            slim_validated[:req.preview_limit]
+            if (req.preview_limit and req.preview_limit > 0)
+            else slim_validated
+        )
+
+        return {
+            "validated": out_validated,
+            "total_rows": len(slim_validated),
+            "report": result.get("report", []),
+            "stats": result.get("stats", {}),
+            "applied_standard_rules": result.get("applied_standard_rules", []),
+            "dynamic_rules": normalized_rules,
+            "selected_rules_received": req.selected_rules,
+        }
 
     except HTTPException:
         raise
@@ -235,7 +357,10 @@ async def validate_upload(
     file: UploadFile = File(...),
     custom_prompts_json: Optional[str] = Form(None),
     dynamic_rules_json: Optional[str] = Form(None),
-    selected_rules_json: Optional[str] = Form(None)
+    selected_rules_json: Optional[str] = Form(None),
+    project_id: Optional[str] = Form(None),
+    mock_cycle: Optional[str] = Form("mock-0"),
+    preview_limit: Optional[int] = Form(None),
 ):
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Only .csv files are supported.")
@@ -263,12 +388,150 @@ async def validate_upload(
 
     logger.debug("validate_upload selected_rules=%s", selected_rules)
     result = agent.run_validation(obj, rows, dynamic_rules, selected_rules)
-    result["dynamic_rules"] = dynamic_rules
-    result["selected_rules_received"] = selected_rules
-    result["headers"] = list(df.columns)
-    result["rows"] = rows
-    result["filename"] = file.filename
-    return result
+    slim_validated = _strip_validated_rows(result.get("validated", []))
+
+    mc = mock_cycle or "mock-0"
+    if project_id:
+        error_report = _build_error_report(slim_validated, result.get("report", []))
+        cache_stage_dataset(
+            stage="validate_rows",
+            project_id=project_id,
+            target_object=obj,
+            mock_cycle=mc,
+            rows=slim_validated,
+            meta={
+                "report": result.get("report", []),
+                "stats": result.get("stats", {}),
+                "dynamic_rules": dynamic_rules,
+                "applied_standard_rules": result.get("applied_standard_rules", []),
+            },
+        )
+        cache_stage_dataset(
+            stage="validate",
+            project_id=project_id,
+            target_object=obj,
+            mock_cycle=mc,
+            rows=error_report,
+        )
+        set_cached(f"validate_source|{project_id}|{obj.upper()}|{mc}", rows)
+
+    out_validated = slim_validated[:preview_limit] if (preview_limit and preview_limit > 0) else slim_validated
+
+    return {
+        "validated": out_validated,
+        "total_rows": len(slim_validated),
+        "report": result.get("report", []),
+        "stats": result.get("stats", {}),
+        "applied_standard_rules": result.get("applied_standard_rules", []),
+        "dynamic_rules": dynamic_rules,
+        "selected_rules_received": selected_rules,
+        "headers": list(df.columns),
+        "filename": file.filename,
+    }
+
+
+@router.get("/validate/rows")
+def get_validate_rows_page(
+    project_id: str,
+    target_object: str = "CUSTOMER",
+    mock_cycle: Optional[str] = "mock-0",
+    page: int = 1,
+    page_size: int = 15,
+    status_filter: str = "ALL",
+    key_filter: str = "",
+    rule_filter: str = "",
+):
+    try:
+        client = supabase_service.get_client()
+        bundle = load_stage_dataset(
+            client,
+            stage="validate_rows",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+        )
+        all_items = bundle.get("rows", [])
+        filtered = _filter_validated_items(
+            all_items,
+            status_filter=status_filter,
+            key_filter=key_filter,
+            rule_filter=rule_filter,
+        )
+        total_rows = len(filtered)
+        safe_size = max(1, min(int(page_size or 15), 200))
+        total_pages = max(1, (total_rows + safe_size - 1) // safe_size)
+        safe_page = max(1, min(int(page or 1), total_pages))
+        start = (safe_page - 1) * safe_size
+        return {
+            "status": "success",
+            "rows": filtered[start:start + safe_size],
+            "total_rows": total_rows,
+            "unfiltered_total": len(all_items),
+            "page": safe_page,
+            "page_size": safe_size,
+            "total_pages": total_pages,
+        }
+    except Exception as e:
+        logger.exception("Failed to paginate validation rows")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/validate/export-errors-csv")
+def export_validation_errors_csv(
+    project_id: str,
+    target_object: str = "CUSTOMER",
+    mock_cycle: Optional[str] = "mock-0",
+    status_filter: str = "ALL",
+    key_filter: str = "",
+    rule_filter: str = "",
+    filename: str = "validation_results.csv",
+):
+    try:
+        client = supabase_service.get_client()
+        mc = mock_cycle or "mock-0"
+        bundle = load_stage_dataset(
+            client,
+            stage="validate_rows",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mc,
+            prefer_cache=True,
+        )
+        all_items = bundle.get("rows", [])
+        filtered = _filter_validated_items(
+            all_items,
+            status_filter=status_filter,
+            key_filter=key_filter,
+            rule_filter=rule_filter,
+        )
+        source_rows = get_cached(f"validate_source|{project_id}|{target_object.upper()}|{mc}") or []
+        export_rows: List[Dict[str, Any]] = []
+        for v in filtered:
+            idx = int(v.get("idx") or 0)
+            src = source_rows[idx] if 0 <= idx < len(source_rows) and isinstance(source_rows[idx], dict) else {}
+            err_str = "; ".join(f"[{e.get('f')}] {e.get('m')}" for e in (v.get("errs") or []))
+            warn_str = "; ".join(f"[{w.get('f')}] {w.get('m')}" for w in (v.get("warns") or []))
+            row_out = {
+                "Row": idx + 1,
+                "Primary_Key": v.get("primary_key", ""),
+                "Status": v.get("st", ""),
+                "Errors": err_str,
+                "Warnings": warn_str,
+            }
+            for k, val in src.items():
+                if k not in row_out:
+                    row_out[k] = val
+            export_rows.append(row_out)
+
+        if not export_rows:
+            raise HTTPException(status_code=404, detail="No matching validation rows to export.")
+        return stream_csv_response(export_rows, filename=filename)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Failed to export validation CSV")
+        raise HTTPException(status_code=500, detail=str(e))
 
 def _rows_to_csv(rows: List[Dict[str, str]], cols: List[str]) -> str:
     buf = io.StringIO()
@@ -299,7 +562,7 @@ def sample_csv(obj: str = "CUSTOMER", count: int = 200):
 class SaveValidationRequest(BaseModel):
     project_id: str
     target_object: str
-    payload: list
+    payload: Optional[list] = None
     dynamic_rules: Optional[List[Dict[str, Any]]] = None
     mock_cycle: Optional[str] = "mock-0"
 
@@ -307,13 +570,36 @@ class SaveValidationRequest(BaseModel):
 def save_validation(req: SaveValidationRequest):
     try:
         client = supabase_service.get_client()
-        # Resolve target_object name to object_id
-        res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-        if not res_obj.data:
+        object_id = resolve_object_id(client, req.target_object)
+        if not object_id:
             raise HTTPException(status_code=400, detail=f"SAP object '{req.target_object}' not found.")
-        object_id = res_obj.data[0]["id"]
         mock_cycle = req.mock_cycle or "mock-0"
-        
+
+        payload_to_save = req.payload
+        if not payload_to_save:
+            cached = load_stage_dataset(
+                client,
+                stage="validate_rows",
+                project_id=req.project_id,
+                target_object=req.target_object,
+                mock_cycle=mock_cycle,
+                prefer_cache=True,
+            )
+            slim_validated = cached.get("rows", [])
+            if slim_validated and isinstance(slim_validated[0], dict) and ("errs" in slim_validated[0] or "warns" in slim_validated[0]):
+                report_meta = cached.get("meta", {}).get("report", [])
+                payload_to_save = _build_error_report(slim_validated, report_meta)
+            else:
+                cached_flat = load_stage_dataset(
+                    client,
+                    stage="validate",
+                    project_id=req.project_id,
+                    target_object=req.target_object,
+                    mock_cycle=mock_cycle,
+                    prefer_cache=True,
+                )
+                payload_to_save = cached_flat.get("rows", [])
+
         # Delete old validation if any
         client.table("validation_report") \
             .delete() \
@@ -322,13 +608,21 @@ def save_validation(req: SaveValidationRequest):
             .eq("mock_cycle", mock_cycle) \
             .execute()
             
-        # Insert the new validation payload
-        res = client.table("validation_report").insert({
+        # Insert the new validation payload (flat Cleanser-compatible issue list)
+        client.table("validation_report").insert({
             "project_id": req.project_id,
             "object_id": object_id,
             "mock_cycle": mock_cycle,
-            "payload": req.payload
+            "payload": payload_to_save or []
         }).execute()
+
+        cache_stage_dataset(
+            stage="validate",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=mock_cycle,
+            rows=payload_to_save or [],
+        )
 
         # Save dynamic rules to database if provided (scoped strictly to source='validate')
         if req.dynamic_rules is not None:

@@ -23,6 +23,16 @@ from pydantic import BaseModel
 import pandas as pd
 
 from services.supabase_client import supabase_service
+from services.dataset_store import (
+    cache_stage_dataset,
+    get_cached,
+    load_stage_dataset,
+    paginate_rows,
+    parse_csv_param,
+    resolve_object_id,
+    set_cached,
+    stream_csv_response,
+)
 from services.dynamic_guardrails import (
     validate_harmonization_transform_ast,
     is_master_data_field,
@@ -38,9 +48,6 @@ from agents.harmonization_agent import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-# In-memory session store for download results (simple approach)
-_session_store: dict = {}
 
 
 def _collect_custom_prompts(rule_config: Optional[Dict[str, Any]], custom_prompts: Optional[List[str]]) -> List[str]:
@@ -170,15 +177,15 @@ async def run_harmonization(
             raise HTTPException(400, f"Invalid mode: {mode}. Must be 'single' or 'multi'")
 
         session_id = str(uuid.uuid4())
-        if not result.final_table.empty:
-            _session_store[session_id] = result.final_table
-
         final_rows = result.final_table.fillna("").to_dict(orient="records") if not result.final_table.empty else []
         columns = list(result.final_table.columns) if not result.final_table.empty else []
+        if final_rows:
+            set_cached(f"harmonize_session|{session_id}", final_rows)
 
         return {
             "session_id": session_id,
             "final_table": final_rows,
+            "total_rows": len(final_rows),
             "columns": columns,
             "stats": result.stats,
             "fix_log": result.fix_log,
@@ -204,6 +211,7 @@ class HarmonizeFlowRequest(BaseModel):
     currency: str = "INR"
     primary_source: str = "SAP_ECC"
     preview: bool = False
+    preview_limit: Optional[int] = None
     rule_config: Optional[Dict[str, Any]] = None
     custom_prompts: Optional[List[str]] = None
     mock_cycle: Optional[str] = "mock-0"
@@ -218,33 +226,22 @@ def run_harmonization_flow(req: HarmonizeFlowRequest):
         )
         agent = HarmonizationAgent(config)
 
-        # Get object_id
-        res_obj = client.table("sap_objects").select("id").ilike("name", req.sap_object).execute()
-        if not res_obj.data:
-            raise HTTPException(400, f"SAP object '{req.sap_object}' not found")
-        object_id = res_obj.data[0]["id"]
         mock_cycle = req.mock_cycle or "mock-0"
 
-        # 1. Fetch Extracted Data from DB for this mock cycle
-        res_data = client.table("extracted_data").select("payload").eq("project_id", req.project_id).eq("object_id", object_id).eq("mock_cycle", mock_cycle).order("created_at", desc=True).limit(1).execute()
-        if not res_data.data:
-            raise HTTPException(400, "No extracted data found for this project and object in the database.")
-        
-        extracted_payload = res_data.data[0]["payload"]
-        if not extracted_payload:
-            raise HTTPException(400, "Extracted data payload is empty.")
-            
-        if isinstance(extracted_payload, dict):
-            extracted_rows = extracted_payload.get("rows", [])
-            extracted_tables = extracted_payload.get("tables", [])
-        elif isinstance(extracted_payload, list):
-            extracted_rows = extracted_payload
-            extracted_tables = []
-        else:
-            raise HTTPException(400, "Invalid extracted data format in database.")
-            
+        # 1. Fetch Extracted Data (cache-first, fallback to DB)
+        extracted_bundle = load_stage_dataset(
+            client,
+            stage="extract",
+            project_id=req.project_id,
+            target_object=req.sap_object,
+            mock_cycle=mock_cycle,
+            prefer_cache=True,
+        )
+        extracted_rows = extracted_bundle.get("rows", [])
+        extracted_tables = extracted_bundle.get("tables", [])
+
         if not extracted_rows:
-            raise HTTPException(400, "Extracted data records are empty.")
+            raise HTTPException(400, "Extracted data records are empty. Please run Step 3 extraction first.")
 
         primary_df = pd.DataFrame(extracted_rows)
 
@@ -287,17 +284,32 @@ def run_harmonization_flow(req: HarmonizeFlowRequest):
             dynamic_rules=dynamic_rules,
         )
 
-        # Store result for download
         session_id = str(uuid.uuid4())
-        if not result.final_table.empty:
-            _session_store[session_id] = result.final_table
-
         final_rows = result.final_table.fillna("").to_dict(orient="records") if not result.final_table.empty else []
         columns = list(result.final_table.columns) if not result.final_table.empty else []
 
+        if final_rows:
+            set_cached(f"harmonize_session|{session_id}", final_rows)
+            cache_stage_dataset(
+                stage="harmonize",
+                project_id=req.project_id,
+                target_object=req.sap_object,
+                mock_cycle=mock_cycle,
+                rows=final_rows,
+                tables=extracted_tables,
+                meta={"columns": columns},
+            )
+
+        out_rows = (
+            final_rows[:req.preview_limit]
+            if (req.preview_limit and req.preview_limit > 0)
+            else final_rows
+        )
+
         return {
             "session_id": session_id,
-            "final_table": final_rows,
+            "final_table": out_rows,
+            "total_rows": len(final_rows),
             "columns": columns,
             "tables": extracted_tables,
             "stats": result.stats,
@@ -328,6 +340,7 @@ async def run_harmonization_multi_flow(
     secondary_file: UploadFile = File(...),
     secondary_mapping_file: Optional[UploadFile] = File(None),
     preview: str = Form("false"),
+    preview_limit: Optional[int] = Form(None),
     rule_config_json: str = Form(""),
     custom_prompts_json: str = Form(""),
     join_keys_json: str = Form(""),
@@ -454,17 +467,32 @@ async def run_harmonization_multi_flow(
             join_keys=join_keys,
         )
 
-        # Store result for download
         session_id = str(uuid.uuid4())
-        if not result.final_table.empty:
-            _session_store[session_id] = result.final_table
-
         final_rows = result.final_table.fillna("").to_dict(orient="records") if not result.final_table.empty else []
         columns = list(result.final_table.columns) if not result.final_table.empty else []
 
+        if final_rows:
+            set_cached(f"harmonize_session|{session_id}", final_rows)
+            cache_stage_dataset(
+                stage="harmonize",
+                project_id=project_id,
+                target_object=sap_object,
+                mock_cycle=mock_cycle or "mock-0",
+                rows=final_rows,
+                tables=extracted_tables,
+                meta={"columns": columns},
+            )
+
+        out_rows = (
+            final_rows[:preview_limit]
+            if (preview_limit and preview_limit > 0)
+            else final_rows
+        )
+
         return {
             "session_id": session_id,
-            "final_table": final_rows,
+            "final_table": out_rows,
+            "total_rows": len(final_rows),
             "columns": columns,
             "tables": extracted_tables,
             "stats": result.stats,
@@ -581,25 +609,89 @@ def generate_dynamic_rules(req: GenerateHarmonizationRulesRequest):
 @router.get("/harmonize/download/{session_id}")
 async def download_result(session_id: str):
     """Download the harmonized result as a CSV file."""
-    if session_id not in _session_store:
+    rows = get_cached(f"harmonize_session|{session_id}")
+    if rows is None:
         raise HTTPException(404, "Session not found. Please run harmonization again.")
+    return stream_csv_response(rows, filename="harmonized_output.csv")
 
-    df = _session_store[session_id]
-    csv_buffer = io.StringIO()
-    df.to_csv(csv_buffer, index=False)
-    csv_buffer.seek(0)
 
-    return StreamingResponse(
-        io.BytesIO(csv_buffer.getvalue().encode("utf-8")),
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=harmonized_output.csv"},
-    )
+@router.get("/harmonize/rows")
+def get_harmonize_rows_page(
+    project_id: str,
+    target_object: Optional[str] = None,
+    mock_cycle: Optional[str] = "mock-0",
+    page: int = 1,
+    page_size: int = 15,
+    key_filter: str = "",
+    columns: Optional[str] = None,
+    key_columns: Optional[str] = None,
+):
+    try:
+        client = supabase_service.get_client()
+        bundle = load_stage_dataset(
+            client,
+            stage="harmonize",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+        )
+        rows = bundle.get("rows", [])
+        paged = paginate_rows(
+            rows,
+            page=page,
+            page_size=page_size,
+            key_filter=key_filter,
+            key_columns=parse_csv_param(key_columns),
+            columns=parse_csv_param(columns),
+        )
+        return {"status": "success", **paged}
+    except Exception as e:
+        logger.exception("Failed to paginate harmonized rows")
+        raise HTTPException(500, str(e))
+
+
+@router.get("/harmonize/export-csv")
+def export_harmonize_csv(
+    project_id: str,
+    target_object: Optional[str] = None,
+    mock_cycle: Optional[str] = "mock-0",
+    key_filter: str = "",
+    columns: Optional[str] = None,
+    key_columns: Optional[str] = None,
+    filename: str = "harmonized_data.csv",
+):
+    try:
+        client = supabase_service.get_client()
+        bundle = load_stage_dataset(
+            client,
+            stage="harmonize",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+        )
+        rows = bundle.get("rows", [])
+        if not rows:
+            raise HTTPException(404, "No harmonized data found to export.")
+        return stream_csv_response(
+            rows,
+            filename=filename,
+            columns=parse_csv_param(columns),
+            key_filter=key_filter,
+            key_columns=parse_csv_param(key_columns),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Failed to export harmonized CSV")
+        raise HTTPException(500, str(e))
 
 
 class SaveHarmonizedRequest(BaseModel):
     project_id: str
     target_object: str
-    payload: list
+    payload: Optional[list] = None
     tables: Optional[list] = None
     mock_cycle: Optional[str] = "mock-0"
 
@@ -607,16 +699,30 @@ class SaveHarmonizedRequest(BaseModel):
 def save_harmonized_data(req: SaveHarmonizedRequest):
     try:
         client = supabase_service.get_client()
-        res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-        if not res_obj.data:
-            clean_name = "Customer" if "CUSTOMER" in req.target_object.upper() else ("Vendor" if "VENDOR" in req.target_object.upper() else "Material")
-            res_obj = client.table("sap_objects").select("id").ilike("name", clean_name).execute()
-            if not res_obj.data:
-                raise HTTPException(400, f"SAP object '{req.target_object}' not found")
-        
-        obj_id = res_obj.data[0]["id"]
+        obj_id = resolve_object_id(client, req.target_object)
+        if not obj_id:
+            raise HTTPException(400, f"SAP object '{req.target_object}' not found")
+
         mock_cycle = req.mock_cycle or "mock-0"
-        
+        payload_rows = req.payload
+        tables_to_save = req.tables
+        if not payload_rows:
+            payload_rows = get_cached(
+                f"validate_source|{req.project_id}|{req.target_object.upper()}|{mock_cycle}"
+            )
+        if not payload_rows:
+            cached = load_stage_dataset(
+                client,
+                stage="harmonize",
+                project_id=req.project_id,
+                target_object=req.target_object,
+                mock_cycle=mock_cycle,
+                prefer_cache=True,
+            )
+            payload_rows = cached.get("rows", [])
+            if tables_to_save is None:
+                tables_to_save = cached.get("tables", [])
+
         # Delete old harmonized data if any for this mock cycle
         client.table("harmonized_data") \
             .delete() \
@@ -626,9 +732,9 @@ def save_harmonized_data(req: SaveHarmonizedRequest):
             .execute()
         
         stored_payload = {
-            "rows": req.payload,
-            "tables": req.tables or []
-        } if req.tables else req.payload
+            "rows": payload_rows or [],
+            "tables": tables_to_save or []
+        } if tables_to_save else (payload_rows or [])
 
         client.table("harmonized_data").insert({
             "project_id": req.project_id,
@@ -636,8 +742,19 @@ def save_harmonized_data(req: SaveHarmonizedRequest):
             "mock_cycle": mock_cycle,
             "payload": stored_payload
         }).execute()
+
+        cache_stage_dataset(
+            stage="harmonize",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=mock_cycle,
+            rows=payload_rows or [],
+            tables=tables_to_save or [],
+        )
         
-        return {"status": "success"}
+        return {"status": "success", "total_rows": len(payload_rows or [])}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("Save harmonized data failed")
         raise HTTPException(500, f"Failed to save data: {str(e)}")

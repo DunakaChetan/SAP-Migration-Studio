@@ -6,6 +6,7 @@ import { useToast } from '@/components/ui/toast';
 import { useLoading } from '@/components/ui/loading-overlay';
 import { OBJS } from '@/data/sap-schemas';
 import { dl } from '@/lib/utils';
+import { downloadServerCsv, useServerPaginatedRows } from '@/utils/serverRows';
 import { PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button, Badge, StatBox, StatsGrid, EmptyState, RuleImpactBarChart, type RuleImpactGroup, type RuleChangeDetail } from '@/components/shared';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 import { ArrowLeft, ArrowRight, Search, Download, Upload, ListChecks, Save, Database, Sparkles, Plus, Trash2, Zap, FileText, Pencil, Check, X, ChevronDown, ChevronUp } from 'lucide-react';
@@ -94,6 +95,22 @@ export function Step5Validate() {
   const [openActiveRulesAccordion, setOpenActiveRulesAccordion] = useState(false);
   const [openResultsAccordion, setOpenResultsAccordion] = useState(false);
   const [resultsPage, setResultsPage] = useState(1);
+
+  const totalValidatedRows = Math.max(
+    state.validated.length,
+    state.totalCounts?.validated || ((state.stats?.errors || 0) + (state.stats?.warns || 0) + (state.stats?.passed || 0)) || 0
+  );
+  const { rows: paginatedValidated, totalRows: paginatedValidatedTotal } = useServerPaginatedRows({
+    enabled: Boolean(state.projectId && totalValidatedRows > state.validated.length),
+    endpoint: '/api/validate/rows',
+    projectId: state.projectId,
+    targetObject: state.obj,
+    mockCycle: state.activeMock || 'mock-0',
+    page: resultsPage,
+    pageSize: 15,
+    fallbackRows: state.validated,
+    serverTotalCount: totalValidatedRows,
+  });
 
   // Dynamic Rules State
   const [customPrompts, setCustomPrompts] = useState<string[]>([]);
@@ -197,9 +214,14 @@ export function Step5Validate() {
   };
 
   const has = state.validated.length > 0;
-  const eR = state.validated.filter((v) => v.st === 'ERROR').length;
-  const wR = state.validated.filter((v) => v.st === 'WARN').length;
-  const pR = state.validated.filter((v) => v.st === 'PASS').length;
+  const totalValCount = Math.max(
+    state.validated.length,
+    state.totalCounts?.validated || ((state.stats?.errors || 0) + (state.stats?.warns || 0) + (state.stats?.passed || 0)) || 0
+  );
+  const useFullStats = Boolean(state.projectId && totalValCount > state.validated.length && state.stats);
+  const eR = useFullStats ? (state.stats.errors || 0) : state.validated.filter((v) => v.st === 'ERROR').length;
+  const wR = useFullStats ? (state.stats.warns || 0) : state.validated.filter((v) => v.st === 'WARN').length;
+  const pR = useFullStats ? (state.stats.passed || 0) : state.validated.filter((v) => v.st === 'PASS').length;
 
   async function runValidation() {
     if (source === 'upload' && !uploadedFile) {
@@ -248,14 +270,20 @@ export function Step5Validate() {
         const selectedList = Object.keys(selectedRules)
           .filter((k) => selectedRules[k] && !standardRuleOverrides[k]);
         fd.append('selected_rules_json', JSON.stringify(selectedList));
+        if (state.projectId) {
+          fd.append('project_id', state.projectId);
+          fd.append('mock_cycle', state.activeMock || 'mock-0');
+        }
+        fd.append('preview_limit', '15');
         const res = await fetch(`${VALIDATE_API}/api/validate/upload-csv`, { method: 'POST', body: fd });
         if (!res.ok) {
           const e = await res.json().catch(() => ({}));
           throw new Error(e.detail || 'CSV validation failed');
         }
         data = await res.json();
-        setUploadMeta({ rows: data.rows?.length || 0, cols: data.headers?.length || 0 });
-        setUploadedRows(data.rows || []);
+        const totalCsvRows = Number(data.total_rows ?? data.stats?.total ?? (data.validated || []).length);
+        setUploadMeta({ rows: totalCsvRows, cols: data.headers?.length || 0 });
+        setUploadedRows(null);
       } else {
         const res = await fetch(`${VALIDATE_API}/api/validate/flow`, {
           method: 'POST',
@@ -266,7 +294,8 @@ export function Step5Validate() {
             custom_prompts: allPrompts,
             selected_rules: Object.keys(selectedRules).filter((k) => selectedRules[k] && !standardRuleOverrides[k]),
             dynamic_rules: savedDynamicRules.filter((r) => selectedDynamicRules[r.id] !== false) || [],
-            mock_cycle: state.activeMock || 'mock-0'
+            mock_cycle: state.activeMock || 'mock-0',
+            preview_limit: 15,
           }),
         });
         if (!res.ok) {
@@ -279,6 +308,7 @@ export function Step5Validate() {
       }
 
       const newDynRules = data.dynamic_rules || [];
+      const totalValidated = Number(data.total_rows ?? data.stats?.total ?? (data.validated || []).length);
       dispatch({
         type: 'BATCH_UPDATE',
         updates: {
@@ -286,6 +316,7 @@ export function Step5Validate() {
           validationReport: data.report,
           dynamicRules: newDynRules,
           stats: { ...state.stats, errors: data.stats.errors, warns: data.stats.warns, passed: data.stats.passed },
+          totalCounts: { ...(state.totalCounts || {}), validated: totalValidated },
         },
       });
       // Update selected dynamic rules state to include new ones
@@ -460,8 +491,8 @@ export function Step5Validate() {
       toast('No project ID found. Please select or create a project first.', 'err');
       return;
     }
-    const rowsToSave = uploadedRows || state.validated.map((v) => v.row as Record<string, string>);
-    if (!rowsToSave || rowsToSave.length === 0) {
+    const rowsToSave = uploadedRows || (uploadMeta?.rows ? undefined : state.validated.map((v) => v.row as Record<string, string>).filter(Boolean));
+    if (!uploadMeta?.rows && (!rowsToSave || rowsToSave.length === 0)) {
       toast('No uploaded data to save. Please run validation on an uploaded CSV first.', 'err');
       return;
     }
@@ -485,16 +516,20 @@ export function Step5Validate() {
         throw new Error(data.detail || 'Failed to save uploaded data');
       }
 
+      const saveRes = await res.json().catch(() => ({}));
+      const savedCount = Number(saveRes.total_rows ?? uploadMeta?.rows ?? rowsToSave?.length ?? 0);
+
       dispatch({
         type: 'BATCH_UPDATE',
         updates: {
-          harmonized: rowsToSave,
+          harmonized: rowsToSave ? rowsToSave.slice(0, 15) : state.harmonized,
+          totalCounts: { ...(state.totalCounts || {}), harmonized: savedCount },
           isHarmonizedSaved: true,
         },
       });
 
       hideLoad();
-      toast(`Master dataset updated with ${rowsToSave.length} records successfully!`, 'ok');
+      toast(`Master dataset updated with ${savedCount} records successfully!`, 'ok');
     } catch (err: any) {
       hideLoad();
       toast(err.message || 'Failed to save uploaded data', 'err');
@@ -510,27 +545,31 @@ export function Step5Validate() {
 
     showLoad('Saving data...', 'Persisting validated records to database');
     try {
-      const errorReport: any[] = [];
-      state.validated.forEach((v) => {
-        [...v.errs, ...v.warns].forEach((e) => {
-          const isDyn = e.rule.startsWith('DYNAMIC_') || !['REQUIRED_FIELDS', 'FIELD_LENGTH', 'COUNTRY_ISO', 'CURRENCY_ISO', 'NUMERIC_ID', 'EMAIL_FORMAT', 'DATE_FORMAT'].includes(e.rule);
-          let val = v.row[e.f];
-          if (val === undefined) {
-            const matchKey = Object.keys(v.row || {}).find((k) => k.toLowerCase() === (e.f || '').toLowerCase());
-            val = matchKey ? v.row[matchKey] : '';
-          }
-          errorReport.push({
-            rule_code: e.rule,
-            rule_type: isDyn ? 'Dynamic AI Rule' : 'Standard SAP Rule',
-            row_number: v.idx + 1,
-            primary_key_value: getPrimaryKeyValue(v.row, state.obj),
-            field_name: e.f,
-            severity: e.sev,
-            reason: e.m,
-            invalid_value: String(val ?? '')
+      let errorReport: any[] | undefined = undefined;
+      if (!state.projectId) {
+        errorReport = [];
+        state.validated.forEach((v) => {
+          const rowObj = (v as any).row || {};
+          [...(v.errs || []), ...(v.warns || [])].forEach((e) => {
+            const isDyn = e.rule.startsWith('DYNAMIC_') || !['REQUIRED_FIELDS', 'FIELD_LENGTH', 'COUNTRY_ISO', 'CURRENCY_ISO', 'NUMERIC_ID', 'EMAIL_FORMAT', 'DATE_FORMAT'].includes(e.rule);
+            let val = rowObj[e.f];
+            if (val === undefined) {
+              const matchKey = Object.keys(rowObj).find((k) => k.toLowerCase() === (e.f || '').toLowerCase());
+              val = matchKey ? rowObj[matchKey] : '';
+            }
+            errorReport!.push({
+              rule_code: e.rule,
+              rule_type: isDyn ? 'Dynamic AI Rule' : 'Standard SAP Rule',
+              row_number: v.idx + 1,
+              primary_key_value: String((v as any).primary_key || getPrimaryKeyValue(rowObj, state.obj)),
+              field_name: e.f,
+              severity: e.sev,
+              reason: e.m,
+              invalid_value: String(val ?? '')
+            });
           });
         });
-      });
+      }
 
       const res = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/validate/save`, {
         method: 'POST',
@@ -562,12 +601,13 @@ export function Step5Validate() {
         const isDyn = e.rule.startsWith('DYNAMIC_') || !['REQUIRED_FIELDS', 'FIELD_LENGTH', 'COUNTRY_ISO', 'CURRENCY_ISO', 'NUMERIC_ID', 'EMAIL_FORMAT', 'DATE_FORMAT'].includes(e.rule);
         const ruleType = isDyn ? 'Dynamic AI Rule' : 'Standard SAP Rule';
 
-        let val = v.row[e.f];
+        const rowObj = (v as any).row || {};
+        let val = rowObj[e.f];
         if (val === undefined) {
-          const matchKey = Object.keys(v.row || {}).find((k) => k.toLowerCase() === (e.f || '').toLowerCase());
-          val = matchKey ? v.row[matchKey] : '';
+          const matchKey = Object.keys(rowObj).find((k) => k.toLowerCase() === (e.f || '').toLowerCase());
+          val = matchKey ? rowObj[matchKey] : '';
         }
-        const pkValue = getPrimaryKeyValue(v.row, state.obj).replace(/"/g, "'");
+        const pkValue = String((v as any).primary_key || getPrimaryKeyValue(rowObj, state.obj)).replace(/"/g, "'");
         const cleanVal = String(val ?? '').replace(/"/g, "'");
         const cleanMsg = String(e.m ?? '').replace(/"/g, "'");
         rows.push(`${v.idx + 1},"${pkValue}","${e.rule}","${ruleType}","${e.f}","${e.sev}","${cleanMsg}","${cleanVal}"`);
@@ -845,10 +885,10 @@ export function Step5Validate() {
 
           {has && (
             <StatsGrid>
-              <StatBox value={pR} label="PASS" subtitle={`${Math.round((pR / (state.validated.length || 1)) * 100)}%`} color="var(--color-success)" />
+              <StatBox value={pR} label="PASS" subtitle={`${Math.round((pR / (totalValCount || 1)) * 100)}%`} color="var(--color-success)" />
               <StatBox value={eR} label="ERRORS" subtitle="Blocks migration" color="var(--color-danger)" />
               <StatBox value={wR} label="WARNINGS" subtitle="Review needed" color="var(--color-warning)" />
-              <StatBox value={state.validated.length} label="Total" color="var(--color-primary-500)" />
+              <StatBox value={totalValCount} label="Total" color="var(--color-primary-500)" />
             </StatsGrid>
           )}
 
@@ -1163,7 +1203,26 @@ export function Step5Validate() {
             <CardHeader title="Validation Report — Active Rules" subtitle="Executed Dynamic AI Rules & Standard SAP Rules" icon={<ListChecks className="w-4 h-4" />}>
               <div className="flex items-center gap-2">
                 <Button variant="secondary" size="sm" icon={<Download className="w-3 h-3 text-indigo-500" />} onClick={exportToPDF}>Export PDF</Button>
-                <Button variant="secondary" size="sm" icon={<Download className="w-3 h-3" />} onClick={() => dl(expErrors(), 'errors.csv', 'text/csv')}>Export CSV</Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Download className="w-3 h-3" />}
+                  onClick={() => {
+                    if (state.projectId) {
+                      downloadServerCsv({
+                        endpoint: '/api/validate/export-errors-csv',
+                        projectId: state.projectId,
+                        targetObject: state.obj,
+                        mockCycle: state.activeMock || 'mock-0',
+                        filename: 'errors.csv',
+                      });
+                    } else {
+                      dl(expErrors(), 'errors.csv', 'text/csv');
+                    }
+                  }}
+                >
+                  Export CSV
+                </Button>
                 {selectedRulesReceived && (
                   <div className="text-[12px] text-[var(--text-tertiary)] px-2 py-1 rounded bg-[var(--bg-tertiary)]/60">Received: {selectedRulesReceived.join(', ')}</div>
                 )}
@@ -1235,14 +1294,10 @@ export function Step5Validate() {
           </CardHeader>
           {openResultsAccordion && (
             <CardBody className={has ? 'p-0 overflow-hidden' : undefined}>
-              {has ? (() => {
-                const totalPages = Math.max(1, Math.ceil(state.validated.length / 15));
-                const currentPage = Math.min(resultsPage, totalPages);
-                const paginatedValidated = state.validated.slice((currentPage - 1) * 15, currentPage * 15);
-                return (
+              {has ? (
                   <>
                     <div className="p-4 space-y-1.5">
-                      {paginatedValidated.map((v, i) => (
+                      {paginatedValidated.map((v: any, i: number) => (
                         <div key={i} className="grid grid-cols-[80px_1fr_70px] gap-3 items-start px-3 py-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)]/30">
                           <div>
                             <div className="font-mono text-[11px] text-primary-600 dark:text-primary-400">#{v.idx + 1}</div>
@@ -1251,10 +1306,10 @@ export function Step5Validate() {
                             </div>
                           </div>
                           <div className="space-y-0.5">
-                            {v.errs.slice(0, 2).map((e, ei) => (
+                            {(v.errs || []).slice(0, 2).map((e: any, ei: number) => (
                               <div key={ei} className="text-[11px] text-red-600 dark:text-red-400">✗ <strong>{e.f}</strong>: {e.m}</div>
                             ))}
-                            {v.warns.slice(0, 1).map((w, wi) => (
+                            {(v.warns || []).slice(0, 1).map((w: any, wi: number) => (
                               <div key={wi} className="text-[11px] text-amber-600 dark:text-amber-400">⚠ <strong>{w.f}</strong>: {w.m}</div>
                             ))}
                             {v.st === 'PASS' && <div className="text-[11px] text-emerald-600 dark:text-emerald-400">✓ All rules passed</div>}
@@ -1264,15 +1319,14 @@ export function Step5Validate() {
                       ))}
                     </div>
                     <TablePaginationFooter
-                      currentPage={currentPage}
-                      totalRows={state.validated.length}
+                      currentPage={resultsPage}
+                      totalRows={paginatedValidatedTotal}
                       pageSize={15}
                       onPageChange={setResultsPage}
                       accentColor="violet"
                     />
                   </>
-                );
-              })() : (
+              ) : (
                 <EmptyState icon={<Search className="w-10 h-10 text-primary-500" />} message="Run validation to check field rules" />
               )}
             </CardBody>

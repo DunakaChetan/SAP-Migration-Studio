@@ -7,6 +7,14 @@ import pandas as pd
 from services.supabase_client import supabase_service
 from services.llm_orchestrator import LLMOrchestrator
 from services.dynamic_guardrails import validate_transformation_script_ast
+from services.dataset_store import (
+    cache_stage_dataset,
+    load_stage_dataset,
+    paginate_rows,
+    parse_csv_param,
+    resolve_object_id,
+    stream_csv_response,
+)
 from agents.transformation_agent import TransformationAgent
 import json
 import logging
@@ -18,7 +26,7 @@ router = APIRouter()
 class SaveTransformRequest(BaseModel):
     project_id: str
     target_object: str
-    payload: list
+    payload: Optional[list] = None
     mock_cycle: Optional[str] = "mock-0"
 
 class PipelineStep(BaseModel):
@@ -35,6 +43,7 @@ class ExecutePipelineRequest(BaseModel):
     pipeline: list[PipelineStep]
     fallback_data: Optional[list] = None
     mock_cycle: Optional[str] = "mock-0"
+    preview_limit: Optional[int] = None
 
 class AIPromptRequest(BaseModel):
     prompt: str
@@ -47,6 +56,7 @@ class AITransformRequest(BaseModel):
     current_data: Optional[list] = None
     fallback_data: Optional[list] = None
     mock_cycle: Optional[str] = "mock-0"
+    preview_limit: Optional[int] = None
 
 class BatchTransformRequest(BaseModel):
     project_id: str
@@ -54,6 +64,7 @@ class BatchTransformRequest(BaseModel):
     rules: list
     fallback_data: Optional[list] = None
     mock_cycle: Optional[str] = "mock-0"
+    preview_limit: Optional[int] = None
 
 @router.post("/apply-mappings")
 async def apply_transform_mappings(
@@ -130,14 +141,23 @@ async def apply_transform_mappings(
 def save_transformed_data(req: SaveTransformRequest):
     try:
         client = supabase_service.get_client()
-        res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-        
-        if not res_obj.data:
+        obj_id = resolve_object_id(client, req.target_object)
+        if not obj_id:
             raise HTTPException(400, f"SAP object '{req.target_object}' not found")
-        
-        obj_id = res_obj.data[0]["id"]
+
         mock_cycle = req.mock_cycle or "mock-0"
-        
+        payload_rows = req.payload
+        if not payload_rows:
+            cached = load_stage_dataset(
+                client,
+                stage="transform",
+                project_id=req.project_id,
+                target_object=req.target_object,
+                mock_cycle=mock_cycle,
+                prefer_cache=True,
+            )
+            payload_rows = cached.get("rows", [])
+
         # 1. Clear previous records for this object, project and mock cycle
         client.table("transformed_data") \
             .delete() \
@@ -151,48 +171,46 @@ def save_transformed_data(req: SaveTransformRequest):
             "project_id": req.project_id,
             "object_id": obj_id,
             "mock_cycle": mock_cycle,
-            "payload": req.payload
+            "payload": payload_rows or []
         }).execute()
+
+        cache_stage_dataset(
+            stage="transform",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=mock_cycle,
+            rows=payload_rows or [],
+        )
         
-        return {"status": "success", "message": "Transformed data saved successfully."}
+        return {"status": "success", "message": "Transformed data saved successfully.", "total_rows": len(payload_rows or [])}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Failed to save transformed data: {str(e)}")
 
 @router.post("/ai-apply-mappings")
 def apply_ai_transform_mappings(req: AITransformRequest):
     client = supabase_service.get_client()
+    active_mock = req.mock_cycle or "mock-0"
 
-    # 1. Fetch Cleansed Data or Use Current/Fallback Data
+    # 1. Fetch Cleansed Data (cache-first -> DB fallback) or fallback_data
     cleansed_rows = None
     active_data = req.fallback_data or req.current_data
     if active_data and len(active_data) > 0:
         cleansed_rows = active_data
-        
-    if not cleansed_rows:
-        res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-        if not res_obj.data:
-            clean_name = "Customer" if "CUSTOMER" in req.target_object.upper() else ("Vendor" if "VENDOR" in req.target_object.upper() else "Material")
-            res_obj = client.table("sap_objects").select("id").ilike("name", clean_name).execute()
-        if not res_obj or not res_obj.data:
-            raise HTTPException(status_code=400, detail=f"Target object '{req.target_object}' not found")
-        object_id = res_obj.data[0]["id"]
-        active_mock = req.mock_cycle or "mock-0"
-
-        res_cleansed = client.table("cleansed_data").select("payload").eq("project_id", req.project_id).eq("object_id", object_id).eq("mock_cycle", active_mock).order("created_at", desc=True).limit(1).execute()
-        
-        if not res_cleansed.data:
-            raise HTTPException(status_code=400, detail="No cleansed data found to transform. Run step 6 first.")
-        
-        cleansed_payload = res_cleansed.data[0]["payload"]
-        if isinstance(cleansed_payload, dict) and "rows" in cleansed_payload:
-            cleansed_rows = cleansed_payload["rows"]
-        elif isinstance(cleansed_payload, list):
-            cleansed_rows = cleansed_payload
-        else:
-            raise HTTPException(400, "Invalid cleansed data format.")
+    else:
+        bundle = load_stage_dataset(
+            client,
+            stage="cleanse",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=active_mock,
+            prefer_cache=True,
+        )
+        cleansed_rows = bundle.get("rows", [])
 
     if not cleansed_rows:
-        raise HTTPException(400, "Cleansed data is empty.")
+        raise HTTPException(400, "No cleansed data found to transform. Run step 6 first.")
 
     # 2. Get actual columns dynamically
     available_columns = list(cleansed_rows[0].keys())
@@ -242,9 +260,24 @@ def apply_ai_transform_mappings(req: AITransformRequest):
     agent = TransformationAgent()
     transformed_rows, summary = agent.apply_ai_script(cleansed_rows, python_code)
 
+    cache_stage_dataset(
+        stage="transform",
+        project_id=req.project_id,
+        target_object=req.target_object,
+        mock_cycle=active_mock,
+        rows=transformed_rows,
+        meta={"summary": summary},
+    )
+    out_rows = (
+        transformed_rows[:req.preview_limit]
+        if (req.preview_limit and req.preview_limit > 0)
+        else transformed_rows
+    )
+
     return {
         "status": "success",
-        "data": transformed_rows,
+        "data": out_rows,
+        "total_rows": len(transformed_rows),
         "summary": summary,
         "python_code": python_code,
         "ai_rules": [{"Source_Field": "Python Script", "Source_Data": "", "Target_Data": python_code}]
@@ -253,30 +286,22 @@ def apply_ai_transform_mappings(req: AITransformRequest):
 @router.post("/apply-batch-rules")
 def apply_batch_transform_rules(req: BatchTransformRequest):
     client = supabase_service.get_client()
+    active_mock = req.mock_cycle or "mock-0"
 
     cleansed_rows = []
 
-    # Prioritize fallback_data from active browser state if provided
     if req.fallback_data and len(req.fallback_data) > 0:
         cleansed_rows = req.fallback_data
     else:
-        try:
-            res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-            if not res_obj.data:
-                clean_name = "Customer" if "CUSTOMER" in req.target_object.upper() else ("Vendor" if "VENDOR" in req.target_object.upper() else "Material")
-                res_obj = client.table("sap_objects").select("id").ilike("name", clean_name).execute()
-            if res_obj and res_obj.data:
-                object_id = res_obj.data[0]["id"]
-                active_mock = req.mock_cycle or "mock-0"
-                res_cleansed = client.table("cleansed_data").select("payload").eq("project_id", req.project_id).eq("object_id", object_id).eq("mock_cycle", active_mock).order("created_at", desc=True).limit(1).execute()
-                if res_cleansed.data:
-                    cleansed_payload = res_cleansed.data[0]["payload"]
-                    if isinstance(cleansed_payload, dict) and "rows" in cleansed_payload:
-                        cleansed_rows = cleansed_payload["rows"]
-                    elif isinstance(cleansed_payload, list):
-                        cleansed_rows = cleansed_payload
-        except Exception:
-            pass
+        bundle = load_stage_dataset(
+            client,
+            stage="cleanse",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=active_mock,
+            prefer_cache=True,
+        )
+        cleansed_rows = bundle.get("rows", [])
 
     if not cleansed_rows:
         raise HTTPException(status_code=400, detail="No cleansed data found to transform. Run step 6 first.")
@@ -284,9 +309,24 @@ def apply_batch_transform_rules(req: BatchTransformRequest):
     agent = TransformationAgent()
     transformed_rows, summary = agent.apply_rule_batch(cleansed_rows, req.rules)
 
+    cache_stage_dataset(
+        stage="transform",
+        project_id=req.project_id,
+        target_object=req.target_object,
+        mock_cycle=active_mock,
+        rows=transformed_rows,
+        meta={"summary": summary},
+    )
+    out_rows = (
+        transformed_rows[:req.preview_limit]
+        if (req.preview_limit and req.preview_limit > 0)
+        else transformed_rows
+    )
+
     return {
         "status": "success",
-        "data": transformed_rows,
+        "data": out_rows,
+        "total_rows": len(transformed_rows),
         "summary": summary
     }
 
@@ -351,28 +391,21 @@ def generate_ai_script(req: AIPromptRequest):
 @router.post("/execute-pipeline")
 def execute_pipeline(req: ExecutePipelineRequest):
     client = supabase_service.get_client()
+    active_mock = req.mock_cycle or "mock-0"
 
     current_rows = None
     if req.fallback_data and len(req.fallback_data) > 0:
         current_rows = req.fallback_data
     else:
-        try:
-            res_obj = client.table("sap_objects").select("id").ilike("name", req.target_object).execute()
-            if not res_obj.data:
-                clean_name = "Customer" if "CUSTOMER" in req.target_object.upper() else ("Vendor" if "VENDOR" in req.target_object.upper() else "Material")
-                res_obj = client.table("sap_objects").select("id").ilike("name", clean_name).execute()
-            if res_obj and res_obj.data:
-                object_id = res_obj.data[0]["id"]
-                active_mock = req.mock_cycle or "mock-0"
-                res_cleansed = client.table("cleansed_data").select("payload").eq("project_id", req.project_id).eq("object_id", object_id).eq("mock_cycle", active_mock).order("created_at", desc=True).limit(1).execute()
-                if res_cleansed.data:
-                    cleansed_payload = res_cleansed.data[0]["payload"]
-                    if isinstance(cleansed_payload, dict) and "rows" in cleansed_payload:
-                        current_rows = cleansed_payload["rows"]
-                    elif isinstance(cleansed_payload, list):
-                        current_rows = cleansed_payload
-        except Exception:
-            pass
+        bundle = load_stage_dataset(
+            client,
+            stage="cleanse",
+            project_id=req.project_id,
+            target_object=req.target_object,
+            mock_cycle=active_mock,
+            prefer_cache=True,
+        )
+        current_rows = bundle.get("rows", [])
 
     if not current_rows:
         raise HTTPException(status_code=400, detail="No cleansed data found. Run step 6 first.")
@@ -435,27 +468,142 @@ def execute_pipeline(req: ExecutePipelineRequest):
                     total_summary["table_breakdowns"][t][f]["count"] += stats["count"]
                     total_summary["table_breakdowns"][t][f]["changes"].extend(stats["changes"])
 
+    cache_stage_dataset(
+        stage="transform",
+        project_id=req.project_id,
+        target_object=req.target_object,
+        mock_cycle=active_mock,
+        rows=current_rows,
+        meta={"summary": total_summary},
+    )
+    out_rows = (
+        current_rows[:req.preview_limit]
+        if (req.preview_limit and req.preview_limit > 0)
+        else current_rows
+    )
+
     return {
         "status": "success",
-        "data": current_rows,
+        "data": out_rows,
+        "total_rows": len(current_rows),
         "summary": total_summary
     }
 
-@router.get("/load/{project_id}")
-def load_transformed_data(project_id: str, target_object: Optional[str] = None, mock_cycle: Optional[str] = "mock-0"):
+
+@router.get("/rows")
+def get_transform_rows_page(
+    project_id: str,
+    target_object: str = "CUSTOMER",
+    mock_cycle: str = "mock-0",
+    page: int = 1,
+    page_size: int = 15,
+    key_filter: str = "",
+    columns: Optional[str] = None,
+    key_columns: Optional[str] = None,
+):
     try:
         client = supabase_service.get_client()
-        query = client.table("transformed_data").select("*, sap_objects(name)").eq("project_id", project_id).eq("mock_cycle", mock_cycle or "mock-0")
-        if target_object:
-            clean_name = "Customer" if "CUSTOMER" in target_object.upper() else ("Vendor" if "VENDOR" in target_object.upper() else "Material")
-            res_obj = client.table("sap_objects").select("id").ilike("name", clean_name).execute()
-            if res_obj.data:
-                query = query.eq("object_id", res_obj.data[0]["id"])
-        res = query.order("created_at", desc=True).limit(1).execute()
-        if not res.data:
-            return {"status": "not_found", "data": []}
-        payload = res.data[0].get("payload", [])
-        return {"status": "success", "data": payload if isinstance(payload, list) else (payload.get("rows", []) if isinstance(payload, dict) else [])}
+        bundle = load_stage_dataset(
+            client,
+            stage="transform",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+        )
+        rows = bundle.get("rows", [])
+        paged = paginate_rows(
+            rows,
+            page=page,
+            page_size=page_size,
+            key_filter=key_filter,
+            key_columns=parse_csv_param(key_columns),
+            columns=parse_csv_param(columns),
+        )
+        return {"status": "success", **paged}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/export-csv")
+def export_transform_csv(
+    project_id: str,
+    target_object: str = "CUSTOMER",
+    mock_cycle: str = "mock-0",
+    key_filter: str = "",
+    columns: Optional[str] = None,
+    key_columns: Optional[str] = None,
+    filename: str = "transformed_data.csv",
+):
+    try:
+        client = supabase_service.get_client()
+        bundle = load_stage_dataset(
+            client,
+            stage="transform",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+        )
+        rows = bundle.get("rows", [])
+        if not rows:
+            raise HTTPException(status_code=404, detail="No transformed data found to export.")
+        return stream_csv_response(
+            rows,
+            filename=filename,
+            columns=parse_csv_param(columns),
+            key_filter=key_filter,
+            key_columns=parse_csv_param(key_columns),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/load/{project_id}")
+def load_transformed_data(
+    project_id: str,
+    target_object: Optional[str] = None,
+    mock_cycle: Optional[str] = "mock-0",
+    page: Optional[int] = None,
+    page_size: int = 15,
+    key_filter: str = "",
+    columns: Optional[str] = None,
+    key_columns: Optional[str] = None,
+):
+    try:
+        client = supabase_service.get_client()
+        bundle = load_stage_dataset(
+            client,
+            stage="transform",
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mock_cycle or "mock-0",
+            prefer_cache=True,
+        )
+        rows = bundle.get("rows", [])
+        if not rows:
+            return {"status": "not_found", "data": [], "total_rows": 0}
+        if page is not None:
+            paged = paginate_rows(
+                rows,
+                page=page,
+                page_size=page_size,
+                key_filter=key_filter,
+                key_columns=parse_csv_param(key_columns),
+                columns=parse_csv_param(columns),
+            )
+            return {
+                "status": "success",
+                "data": paged["rows"],
+                "total_rows": paged["total_rows"],
+                "unfiltered_total": paged["unfiltered_total"],
+                "page": paged["page"],
+                "page_size": paged["page_size"],
+                "total_pages": paged["total_pages"],
+            }
+        return {"status": "success", "data": rows, "total_rows": len(rows)}
     except Exception as e:
         logger.error(f"Failed to load transformed data: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Failed to load transformed data: {str(e)}")

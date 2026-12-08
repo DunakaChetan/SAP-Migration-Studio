@@ -3,12 +3,14 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useToast } from '@/components/ui/toast';
 import { useLoading } from '@/components/ui/loading-overlay';
 import { dl, expCSV } from '@/lib/utils';
+import { fetchPaginatedStageRows, downloadServerCsv } from '@/utils/serverRows';
 import { jsPDF } from 'jspdf';
 import {
   PageLayout, PageGrid, GridCol, Card, CardHeader, CardBody, Button,
   StatBox, StatsGrid, DataTable, PageHeader, EmptyState, Select, Badge,
   RuleImpactBarChart, type RuleImpactGroup, type RuleChangeDetail
 } from '@/components/shared';
+import { ServerDataTableCard } from '@/components/shared/ServerDataTableCard';
 
 function buildHarmonizeRuleGroups(fixLog: string[]): RuleImpactGroup[] {
   if (!Array.isArray(fixLog) || fixLog.length === 0) return [];
@@ -1216,7 +1218,7 @@ export function Step4Harmonize() {
       toast('No project ID found. Please create a project first.', 'err');
       return;
     }
-    if (!result?.final_table) return;
+    if (!result) return;
 
     showLoad('Saving data...', 'Persisting harmonized records to database');
     try {
@@ -1227,7 +1229,7 @@ export function Step4Harmonize() {
         body: JSON.stringify({
           project_id: state.projectId,
           target_object: state.obj,
-          payload: result.final_table,
+          payload: state.projectId ? undefined : result.final_table,
           tables: currentTables,
           mock_cycle: state.activeMock || 'mock-0'
         })
@@ -1322,6 +1324,7 @@ export function Step4Harmonize() {
             currency: currency,
             primary_source: state.src || primarySource,
             preview: isPreview,
+            preview_limit: 15,
             rule_config: ruleConfig,
             custom_prompts: customPrompts.length > 0 ? customPrompts : null,
             mock_cycle: state.activeMock || 'mock-0',
@@ -1349,6 +1352,7 @@ export function Step4Harmonize() {
             formData.append('secondary_mapping_file', secMappingFile);
           }
           formData.append('preview', isPreview ? 'true' : 'false');
+          formData.append('preview_limit', '15');
           formData.append('rule_config_json', JSON.stringify(ruleConfig));
           if (customPrompts.length > 0) formData.append('custom_prompts_json', JSON.stringify(customPrompts));
           formData.append('join_keys_json', JSON.stringify(displayedJoinConfig.joins));
@@ -1372,6 +1376,7 @@ export function Step4Harmonize() {
             formData.append('secondary_mapping_file', secMappingFile);
           }
           formData.append('preview', isPreview ? 'true' : 'false');
+          formData.append('preview_limit', '15');
           formData.append('rule_config_json', JSON.stringify(ruleConfig));
           if (customPrompts.length > 0) formData.append('custom_prompts_json', JSON.stringify(customPrompts));
           formData.append('join_keys_json', JSON.stringify(displayedJoinConfig.joins));
@@ -1397,6 +1402,7 @@ export function Step4Harmonize() {
               currency: currency,
               primary_source: state.src || primarySource,
               preview: isPreview,
+              preview_limit: 15,
               rule_config: ruleConfig,
               custom_prompts: customPrompts.length > 0 ? customPrompts : null,
             })
@@ -1429,9 +1435,15 @@ export function Step4Harmonize() {
           } else {
             setPreviewData(null);
             setResult(data);
+            const totalHarm = Number(data.total_rows ?? data.stats?.total_output ?? (data.final_table?.length || 0));
             if (data.final_table && Array.isArray(data.final_table)) {
               dispatch({ type: 'SET_FIELD', field: 'harmonized', value: data.final_table });
             }
+            dispatch({
+              type: 'SET_FIELD',
+              field: 'totalCounts',
+              value: { ...(state.totalCounts || {}), harmonized: totalHarm },
+            });
             dispatch({ type: 'SET_FIELD', field: 'harmonizationResult', value: data });
             if (data.tables && data.tables.length > 0 && (!state.extractedTables || state.extractedTables.length === 0)) {
               dispatch({ type: 'SET_FIELD', field: 'extractedTables', value: data.tables });
@@ -2342,7 +2354,7 @@ export function Step4Harmonize() {
                     <div className="flex items-center gap-2">
                       <CheckCircle2 className="w-4 h-4 shrink-0" />
                       <span>
-                        Loaded {result ? result.stats.total_output : (state.rawData?.length || state.extracted?.length || 0)} records ({result ? result.columns.length : state.headers.length} columns ready)
+                        Loaded {result ? ((result as any).total_rows || result.stats?.total_output || result.final_table?.length || 0) : (state.totalCounts?.extracted || state.totalCounts?.raw || state.rawData?.length || state.extracted?.length || 0)} records ({result ? result.columns.length : state.headers.length} columns ready)
                       </span>
                     </div>
                   </div>
@@ -2596,16 +2608,32 @@ export function Step4Harmonize() {
                   <h3 className="text-xs font-extrabold text-[var(--text-primary)] uppercase tracking-wider">
                     Harmonized Data Preview
                   </h3>
-                  <p className="text-[10px] text-[var(--text-tertiary)]">
-                    {visibleTables.length} of {allTables.length} target SAP tables displayed ({filteredRows.length} rows)
-                  </p>
-                </div>
-              </div>
+                          <p className="text-[10px] text-[var(--text-tertiary)]">
+                            {visibleTables.length} of {allTables.length} target SAP tables displayed ({outputKeyFilter ? filteredRows.length : Math.max(outputRows.length, state.totalCounts?.harmonized || 0)} rows)
+                          </p>
+                        </div>
+                      </div>
 
-              <div className="flex items-center gap-2 ml-auto">
-                <Button variant="secondary" size="sm" icon={<Download className="w-3 h-3" />} onClick={() => dl(expCSV(outputRows), 'harmonized.csv', 'text/csv')}>
-                  Export All CSV
-                </Button>
+                      <div className="flex items-center gap-2 ml-auto">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          icon={<Download className="w-3 h-3" />}
+                          onClick={() =>
+                            downloadServerCsv({
+                              endpoint: '/api/sap/harmonize/export-csv',
+                              projectId: state.projectId,
+                              targetObject: sapObject || state.obj,
+                              mockCycle: state.activeMock || 'mock-0',
+                              keyFilter: outputKeyFilter,
+                              keyColumns: allKeyColumns,
+                              filename: 'harmonized.csv',
+                              fallbackRows: outputRows,
+                            })
+                          }
+                        >
+                          Export All CSV
+                        </Button>
                 <button
                   onClick={() => setOpenPreviewAccordion(!openPreviewAccordion)}
                   className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] hover:bg-[var(--bg-primary)] text-[11px] font-bold text-[var(--text-secondary)] transition-colors cursor-pointer"
@@ -2643,42 +2671,28 @@ export function Step4Harmonize() {
                 ) : (
                   visibleTables.map((t: any) => {
                     const { columns: tableCols, rows: tableRows } = getTableDisplayData(t, filteredRows, state.mapping);
-                    const totalPages = Math.max(1, Math.ceil(tableRows.length / 15));
-                    const currentPage = Math.min(tablePages[t.table_name] || 1, totalPages);
-                    const paginatedRows = tableRows.slice((currentPage - 1) * 15, currentPage * 15);
+                    const currentPage = tablePages[t.table_name] || 1;
 
                     return (
-                      <Card key={t.table_name}>
-                        <CardHeader
-                          title={`Harmonized: ${t.table_name}`}
-                          subtitle={`${tableRows.length} rows × ${tableCols.length} columns${outputKeyFilter ? ' (filtered)' : ''}`}
-                        >
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            icon={<Download className="w-3 h-3" />}
-                            onClick={() => dl(expCSV(tableRows), `${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_harmonized.csv`, 'text/csv')}
-                            className="ml-auto"
-                          >
-                            Export {t.table_name}
-                          </Button>
-                        </CardHeader>
-                        <CardBody className="p-0 overflow-hidden">
-                          <DataTable
-                            rows={paginatedRows}
-                            cols={tableCols}
-                            keyCols={allKeyColumns}
-                          />
-                          <TablePaginationFooter
-                            currentPage={currentPage}
-                            totalRows={tableRows.length}
-                            pageSize={15}
-                            onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
-                            isFiltered={!!outputKeyFilter}
-                            accentColor="purple"
-                          />
-                        </CardBody>
-                      </Card>
+                      <ServerDataTableCard
+                        key={t.table_name}
+                        title={`Harmonized: ${t.table_name}`}
+                        tableCols={tableCols}
+                        allKeyColumns={allKeyColumns}
+                        fallbackRows={tableRows}
+                        serverTotalCount={state.totalCounts?.harmonized || outputRows.length}
+                        currentPage={currentPage}
+                        onPageChange={(newPage) => setTablePages(prev => ({ ...prev, [t.table_name]: newPage }))}
+                        endpoint="/api/sap/harmonize/rows"
+                        exportEndpoint="/api/sap/harmonize/export-csv"
+                        projectId={state.projectId}
+                        targetObject={sapObject || state.obj}
+                        mockCycle={state.activeMock || 'mock-0'}
+                        keyFilter={outputKeyFilter}
+                        exportButtonLabel={`Export ${t.table_name}`}
+                        exportFilename={`${t.table_name.replace(/[\s/]+/g, '_').toLowerCase()}_harmonized.csv`}
+                        accentColor="purple"
+                      />
                     );
                   })
                 )}

@@ -21,8 +21,18 @@ import openpyxl
 from openpyxl.styles import Alignment, Font
 
 from services.supabase_client import supabase_service
+from services.dataset_store import (
+    get_cached,
+    load_stage_dataset,
+    make_dataset_key,
+    paginate_rows,
+    set_cached,
+)
 
 logger = logging.getLogger(__name__)
+
+_TEMPLATE_META_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+_ROW9_STYLES_CACHE: Dict[str, Dict[str, Dict[int, Any]]] = {}
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DMC_DIR = os.path.join(BASE_DIR, "data", "DMC")
@@ -232,32 +242,24 @@ def _load_pipeline_context(
             sap_fields = res_fields.data or []
 
             if project_id and not rows:
-                for table_name, label in (
-                    ("transformed_data", "transformed_data"),
-                    ("cleansed_data", "cleansed_data"),
-                    ("harmonized_data", "harmonized_data"),
+                for stage_name, label in (
+                    ("transform", "transformed_data"),
+                    ("cleanse", "cleansed_data"),
+                    ("harmonize", "harmonized_data"),
                 ):
-                    res_data = (
-                        client.table(table_name)
-                        .select("payload")
-                        .eq("project_id", project_id)
-                        .eq("object_id", object_id)
-                        .eq("mock_cycle", active_mock)
-                        .order("created_at", desc=True)
-                        .limit(1)
-                        .execute()
+                    bundle = load_stage_dataset(
+                        client,
+                        stage=stage_name,
+                        project_id=project_id,
+                        target_object=canonical,
+                        mock_cycle=active_mock,
+                        prefer_cache=True,
                     )
-                    if res_data.data:
-                        payload = res_data.data[0].get("payload")
-                        extracted = (
-                            payload.get("rows", [])
-                            if isinstance(payload, dict)
-                            else (payload if isinstance(payload, list) else [])
-                        )
-                        if extracted:
-                            rows = extracted
-                            data_source = label
-                            break
+                    extracted = bundle.get("rows") or []
+                    if extracted:
+                        rows = extracted
+                        data_source = label
+                        break
 
             if project_id and not mappings:
                 res_map = (
@@ -542,6 +544,7 @@ def _build_prepared_export(
     mappings_override: Optional[List[Dict[str, Any]]] = None,
     template_bytes: Optional[bytes] = None,
     template_filename: Optional[str] = None,
+    need_workbook: bool = True,
 ) -> Dict[str, Any]:
     """Match final output data to the generated SAP DMC template and validate readiness."""
     ctx = _load_pipeline_context(
@@ -555,19 +558,32 @@ def _build_prepared_export(
     rows = ctx["rows"]
     _, default_xlsx_path, default_xml_path = get_template_paths(canonical)
 
+    wb = None
+    sheets_meta: Optional[List[Dict[str, Any]]] = None
+
     if template_bytes and template_filename and template_filename.lower().endswith(".xlsx"):
         wb = openpyxl.load_workbook(BytesIO(template_bytes), data_only=False)
         template_mode = f"Uploaded Template ({template_filename})"
+        sheets_meta = _parse_xlsx_template_sheets(wb, ctx["sap_fields"])
     else:
         if not os.path.exists(default_xlsx_path):
             raise FileNotFoundError(
                 f"Generated DMC template not found: {default_xlsx_path}. "
                 "Run backend/scripts/generate_dmc_templates.py first."
             )
-        wb = openpyxl.load_workbook(default_xlsx_path, data_only=False)
         template_mode = f"Cloned SAP DMC Template ({canonical}.xlsx / {canonical}.xml)"
+        mtime = os.path.getmtime(default_xlsx_path)
+        cached_meta = _TEMPLATE_META_CACHE.get(default_xlsx_path)
+        if not need_workbook and cached_meta and cached_meta[0] == mtime:
+            sheets_meta = cached_meta[1]
+        else:
+            wb = openpyxl.load_workbook(default_xlsx_path, data_only=False)
+            if cached_meta and cached_meta[0] == mtime:
+                sheets_meta = cached_meta[1]
+            else:
+                sheets_meta = _parse_xlsx_template_sheets(wb, ctx["sap_fields"])
+                _TEMPLATE_META_CACHE[default_xlsx_path] = (mtime, sheets_meta)
 
-    sheets_meta = _parse_xlsx_template_sheets(wb, ctx["sap_fields"])
     populated_keys, col_lookup = _build_column_lookup(rows, ctx["mappings"])
 
     prepared_sheets: List[Dict[str, Any]] = []
@@ -731,9 +747,9 @@ def prepare_dmc_preview(
     mappings_override: Optional[List[Dict[str, Any]]] = None,
     template_bytes: Optional[bytes] = None,
     template_filename: Optional[str] = None,
-    preview_limit: Optional[int] = None,
+    preview_limit: Optional[int] = 15,
 ) -> Dict[str, Any]:
-    """Return UI-ready preview payload containing only final output fields and data."""
+    """Return UI-ready preview payload containing only final output fields and paginated preview rows."""
     prepared = _build_prepared_export(
         project_id=project_id,
         target_object=target_object,
@@ -742,18 +758,62 @@ def prepare_dmc_preview(
         mappings_override=mappings_override,
         template_bytes=template_bytes,
         template_filename=template_filename,
+        need_workbook=False,
     )
     prepared.pop("_workbook", None)
+    canonical = prepared["object_name"]
+
+    if project_id:
+        sheet_rows_map = {
+            s["sheet_name"]: s.get("rows", [])
+            for s in prepared["sheets"]
+        }
+        cache_key = make_dataset_key("dmc_sheets", project_id, canonical, mock_cycle or "mock-0")
+        set_cached(cache_key, sheet_rows_map)
+
     for sheet in prepared["sheets"]:
+        full_rows = sheet.pop("rows", [])
         sheet["preview_rows"] = (
-            sheet["rows"][:preview_limit] if preview_limit is not None else sheet["rows"]
+            full_rows[:preview_limit]
+            if (preview_limit is not None and preview_limit > 0)
+            else full_rows
         )
-        sheet.pop("rows", None)
     return prepared
+
+
+def get_dmc_sheet_rows(
+    project_id: str,
+    target_object: str,
+    sheet_name: str,
+    mock_cycle: Optional[str] = "mock-0",
+    page: int = 1,
+    page_size: int = 15,
+    key_filter: str = "",
+) -> Dict[str, Any]:
+    canonical = resolve_object_name(target_object)
+    mc = mock_cycle or "mock-0"
+    cache_key = make_dataset_key("dmc_sheets", project_id, canonical, mc)
+    sheet_map = get_cached(cache_key)
+    if sheet_map is None:
+        prepared = _build_prepared_export(
+            project_id=project_id,
+            target_object=target_object,
+            mock_cycle=mc,
+            need_workbook=False,
+        )
+        prepared.pop("_workbook", None)
+        sheet_map = {s["sheet_name"]: s.get("rows", []) for s in prepared["sheets"]}
+        set_cached(cache_key, sheet_map)
+
+    rows = sheet_map.get(sheet_name, [])
+    paged = paginate_rows(rows, page=page, page_size=page_size, key_filter=key_filter)
+    return {"status": "success", "sheet_name": sheet_name, **paged}
 
 
 def _get_row9_styles(canonical: str) -> Dict[str, Dict[int, Any]]:
     """Read authentic Row 9 cell styles from the original '*1.xlsx' template if present."""
+    if canonical in _ROW9_STYLES_CACHE:
+        return _ROW9_STYLES_CACHE[canonical]
     src_path = os.path.join(DMC_DIR, f"{canonical}1.xlsx")
     styles: Dict[str, Dict[int, Any]] = {}
     if not os.path.exists(src_path):
@@ -772,6 +832,7 @@ def _get_row9_styles(canonical: str) -> Dict[str, Dict[int, Any]]:
                         sheet_styles[c] = copy(cell._style)
                 if sheet_styles:
                     styles[sname] = sheet_styles
+        _ROW9_STYLES_CACHE[canonical] = styles
     except Exception as exc:
         logger.debug(f"Could not extract Row 9 styles from {src_path}: {exc}")
     return styles
@@ -895,6 +956,7 @@ def generate_dmc_xml_bytes(
         mock_cycle=mock_cycle,
         rows_override=rows_override,
         mappings_override=mappings_override,
+        need_workbook=False,
     )
     prepared.pop("_workbook", None)
     canonical = prepared["object_name"]

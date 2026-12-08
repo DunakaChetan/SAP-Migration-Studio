@@ -268,8 +268,10 @@ class ExtractAgent:
             if is_constant:
                 anomaly_badges.append("Constant")
 
-            # Collect detailed failing records / sample values for this field
+            # Collect capped sample of failing records per field to avoid multi-MB payloads
             failing_records = []
+            failing_records_total = 0
+            MAX_FAILING_SAMPLE = 100
 
             # Dynamically resolve primary key columns from active mappings and database schema
             primary_key_cols = []
@@ -279,7 +281,7 @@ class ExtractAgent:
                     src_col = m.get("src")
                     if src_col and src_col not in primary_key_cols:
                         primary_key_cols.append(src_col)
-            
+
             def get_row_identifier(row_dict, row_idx):
                 found_pairs = []
                 for pk_col in primary_key_cols:
@@ -316,51 +318,36 @@ class ExtractAgent:
                 return "Row", f"#{row_idx + 1}"
 
             for idx, raw_val in enumerate(series):
-                row_dict = df.iloc[idx].to_dict()
-                key_field_name, key_field_val = get_row_identifier(row_dict, idx)
-                row_rec_id = f"{key_field_name}: {key_field_val}" if key_field_name != "Row" else key_field_val
                 val_str = "" if pd.isna(raw_val) else str(raw_val)
                 val_clean = val_str.strip()
-                
+
+                issue_payload = None
                 if val_clean == "" and is_mandatory:
-                    failing_records.append({
-                        "row_index": idx + 1,
-                        "key_field": key_field_name,
-                        "key_value": key_field_val,
-                        "record_id": row_rec_id,
-                        "field": col,
-                        "value": "<NULL / EMPTY>",
-                        "issue": f"Missing Mandatory Field [{col}] (Required in S/4HANA)",
-                        "issue_type": "MISSING_MANDATORY",
-                        "severity": "CRITICAL",
-                        "remediation": "Provide default value or enrich source record"
-                    })
+                    issue_payload = ("<NULL / EMPTY>", f"Missing Mandatory Field [{col}] (Required in S/4HANA)", "MISSING_MANDATORY", "CRITICAL", "Provide default value or enrich source record")
                 elif val_str != val_clean:
-                    failing_records.append({
-                        "row_index": idx + 1,
-                        "key_field": key_field_name,
-                        "key_value": key_field_val,
-                        "record_id": row_rec_id,
-                        "field": col,
-                        "value": f"'{val_str}'",
-                        "issue": f"Untrimmed whitespace on [{col}] (Contains leading/trailing space)",
-                        "issue_type": "WHITESPACE",
-                        "severity": "WARNING",
-                        "remediation": "Auto-corrected via TRIM transform in Harmonize step"
-                    })
+                    issue_payload = (f"'{val_str}'", f"Untrimmed whitespace on [{col}] (Contains leading/trailing space)", "WHITESPACE", "WARNING", "Auto-corrected via TRIM transform in Harmonize step")
                 elif len(val_str) > 40:
-                    failing_records.append({
-                        "row_index": idx + 1,
-                        "key_field": key_field_name,
-                        "key_value": key_field_val,
-                        "record_id": row_rec_id,
-                        "field": col,
-                        "value": val_str,
-                        "issue": f"Length exceeded on [{col}] ({len(val_str)} chars > 40 max allowed)",
-                        "issue_type": "LENGTH_OVERFLOW",
-                        "severity": "WARNING",
-                        "remediation": "Review field mapping or apply substring truncation"
-                    })
+                    issue_payload = (val_str[:120], f"Length exceeded on [{col}] ({len(val_str)} chars > 40 max allowed)", "LENGTH_OVERFLOW", "WARNING", "Review field mapping or apply substring truncation")
+
+                if issue_payload is not None:
+                    failing_records_total += 1
+                    if len(failing_records) < MAX_FAILING_SAMPLE:
+                        row_dict = harmonized_results[idx] if idx < len(harmonized_results) and isinstance(harmonized_results[idx], dict) else df.iloc[idx].to_dict()
+                        key_field_name, key_field_val = get_row_identifier(row_dict, idx)
+                        row_rec_id = f"{key_field_name}: {key_field_val}" if key_field_name != "Row" else key_field_val
+                        rec_val, rec_issue, rec_type, rec_sev, rec_rem = issue_payload
+                        failing_records.append({
+                            "row_index": idx + 1,
+                            "key_field": key_field_name,
+                            "key_value": key_field_val,
+                            "record_id": row_rec_id,
+                            "field": col,
+                            "value": rec_val,
+                            "issue": rec_issue,
+                            "issue_type": rec_type,
+                            "severity": rec_sev,
+                            "remediation": rec_rem
+                        })
 
             eda_stats.append({
                 "field": col,
@@ -380,7 +367,8 @@ class ExtractAgent:
                 "is_constant": is_constant,
                 "is_mixed_type": is_mixed_type,
                 "status": status,
-                "failing_records": failing_records
+                "failing_records": failing_records,
+                "failing_records_total": failing_records_total
             })
 
             # Rules

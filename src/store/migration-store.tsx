@@ -49,6 +49,7 @@ export interface SourceInstance {
   sampleExtracted: boolean; // whether sample 10 records have been extracted
   mapping: MappingEntry[]; // field mappings for this source
   extractedRows?: Record<string, any>[]; // extracted records in target format
+  totalRows?: number; // full extracted record count across server pages
   extractedTables?: any[]; // target SAP structure tables for this source
   edaStats?: any[]; // data quality profile stats for this source
   reportMetrics?: any; // summary score, grade, metrics for this source
@@ -125,6 +126,15 @@ export interface MigrationState {
       key_pairs?: { base_key: string; join_key: string }[];
     }[];
   };
+  totalCounts?: {
+    raw?: number;
+    extracted?: number;
+    harmonized?: number;
+    validated?: number;
+    cleaned?: number;
+    transformed?: number;
+    dmc?: number;
+  };
 }
 
 export const isMock0Completed = (state: MigrationState): boolean => {
@@ -193,6 +203,7 @@ const defaultState: MigrationState = {
   uploadedFilesMeta: [],
   fileSchemas: [],
   joinConfig: { base_file: '', joins: [] },
+  totalCounts: {},
 };
 
 const getInitialState = (): MigrationState => {
@@ -261,12 +272,95 @@ const MigrationContext = createContext<{
   dispatch: React.Dispatch<Action>;
 } | null>(null);
 
+function compactStateForSession(state: MigrationState): Record<string, any> {
+  const PREVIEW_CAP = 15;
+  const LOG_CAP = 200;
+
+  const slimSources = (state.selectedSources || []).map((s) => ({
+    ...s,
+    rawData: Array.isArray(s.rawData) ? s.rawData.slice(0, PREVIEW_CAP) : [],
+    extractedRows: Array.isArray(s.extractedRows) ? s.extractedRows.slice(0, PREVIEW_CAP) : [],
+  }));
+
+  const slimEdaStats = (state.edaStats || []).map((stat: any) =>
+    stat && typeof stat === 'object'
+      ? {
+          ...stat,
+          failing_records: Array.isArray(stat.failing_records)
+            ? stat.failing_records.slice(0, 25)
+            : [],
+        }
+      : stat
+  );
+
+  let slimHarmResult = state.harmonizationResult;
+  if (slimHarmResult && typeof slimHarmResult === 'object') {
+    const { final_table, ...rest } = slimHarmResult;
+    slimHarmResult = {
+      ...rest,
+      final_table: Array.isArray(final_table) ? final_table.slice(0, PREVIEW_CAP) : undefined,
+      fix_log: Array.isArray(rest.fix_log) ? rest.fix_log.slice(0, LOG_CAP) : rest.fix_log,
+    };
+  }
+
+  let slimCleanSummary = state.cleansingSummary;
+  if (slimCleanSummary && typeof slimCleanSummary === 'object') {
+    const { detailed_summary, ...rest } = slimCleanSummary;
+    slimCleanSummary = {
+      ...rest,
+      warnings: Array.isArray(rest.warnings) ? rest.warnings.slice(0, LOG_CAP) : rest.warnings,
+      rows_modified: undefined,
+      dynamic_fixes: rest.dynamic_fixes
+        ? { ...rest.dynamic_fixes, items: (rest.dynamic_fixes.items || []).slice(0, LOG_CAP) }
+        : rest.dynamic_fixes,
+      validation_fixes: rest.validation_fixes
+        ? { ...rest.validation_fixes, items: (rest.validation_fixes.items || []).slice(0, LOG_CAP) }
+        : rest.validation_fixes,
+      cleanser_fixes: rest.cleanser_fixes
+        ? { ...rest.cleanser_fixes, items: (rest.cleanser_fixes.items || []).slice(0, LOG_CAP) }
+        : rest.cleanser_fixes,
+    };
+  }
+
+  const slimValidated = (state.validated || []).slice(0, PREVIEW_CAP).map((v: any) => {
+    if (!v || typeof v !== 'object') return v;
+    const { row, ...rest } = v;
+    return rest;
+  });
+
+  const slimValReport = (state.validationReport || []).map((r: any) =>
+    r && typeof r === 'object'
+      ? {
+          ...r,
+          failures: Array.isArray(r.failures) ? r.failures.slice(0, 50) : [],
+        }
+      : r
+  );
+
+  return {
+    ...state,
+    uploadedData: [],
+    selectedSources: slimSources,
+    rawData: (state.rawData || []).slice(0, PREVIEW_CAP),
+    extracted: (state.extracted || []).slice(0, PREVIEW_CAP),
+    harmonized: (state.harmonized || []).slice(0, PREVIEW_CAP),
+    validated: slimValidated,
+    cleaned: (state.cleaned || []).slice(0, PREVIEW_CAP),
+    transformed: (state.transformed || []).slice(0, PREVIEW_CAP),
+    dmcRows: (state.dmcRows || []).slice(0, PREVIEW_CAP),
+    edaStats: slimEdaStats,
+    harmonizationResult: slimHarmResult,
+    cleansingSummary: slimCleanSummary,
+    validationReport: slimValReport,
+  };
+}
+
 export function MigrationProvider({ children }: { children: ReactNode }) {
   const [state, dispatch] = useReducer(reducer, defaultState, getInitialState);
 
   useEffect(() => {
     try {
-      sessionStorage.setItem('migration_state', JSON.stringify(state));
+      sessionStorage.setItem('migration_state', JSON.stringify(compactStateForSession(state)));
     } catch (e) {
       console.warn('Failed to save state to session storage. It might be too large.', e);
     }
