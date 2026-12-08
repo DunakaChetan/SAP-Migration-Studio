@@ -52,6 +52,78 @@ def normalize_target_object(target_object: Optional[str]) -> str:
     return raw
 
 
+_OBJECT_PRIMARY_KEYS: Dict[str, tuple[str, ...]] = {
+    "CUSTOMER": ("KUNNR", "BPEXT", "CUSTOMER_NUMBER", "CUSTOMER_ID", "PARTY_NUMBER", "ACCOUNT_NUMBER", "PARTNER"),
+    "VENDOR": ("LIFNR", "BPEXT", "VENDOR_NUMBER", "VENDOR_ID", "SUPPLIER_NUMBER", "SUPPLIER_ID", "PARTY_NUMBER", "PARTNER"),
+    "MATERIAL": ("MATNR", "MATERIAL_NUMBER", "MATERIAL_ID", "PART_NUMBER"),
+}
+
+_COMMON_KEY_FIELDS: tuple[str, ...] = (
+    "KUNNR", "LIFNR", "MATNR", "BPEXT", "PARTNER", "BU_PARTNER",
+    "CUSTOMER_NUMBER", "CUSTOMER_ID", "VENDOR_NUMBER", "VENDOR_ID",
+    "SUPPLIER_NUMBER", "SUPPLIER_ID", "MATERIAL_NUMBER", "MATERIAL_ID",
+    "PARTY_NUMBER", "PARTY_ID", "ACCOUNT_NUMBER", "ACCOUNT_ID",
+    "CUSTOMER", "VENDOR", "MATERIAL", "VBELN", "EBELN", "BELNR",
+    "SAKNR", "EQUNR", "ID",
+)
+
+
+def extract_row_primary_key(row: Optional[Dict[str, Any]], target_object: Optional[str] = None) -> tuple[str, str]:
+    """Return (pk_field, pk_value) for a record using business key columns only."""
+    if not isinstance(row, dict) or not row:
+        return "", ""
+
+    obj = normalize_target_object(target_object)
+    candidates: List[str] = list(_OBJECT_PRIMARY_KEYS.get(obj, ()))
+    for k in _COMMON_KEY_FIELDS:
+        if k not in candidates:
+            candidates.append(k)
+
+    # Index row keys by unqualified uppercase name (e.g., HZ_PARTIES.PARTY_NUMBER -> PARTY_NUMBER)
+    base_to_keys: Dict[str, List[str]] = {}
+    for col in row.keys():
+        col_str = str(col)
+        if col_str.startswith("_"):
+            continue
+        clean = re.sub(r"^\[\d+\]\s*", "", col_str).strip()
+        base = clean.split(".")[-1].strip().upper()
+        base_to_keys.setdefault(base, []).append(col_str)
+
+    for cand in candidates:
+        for col_str in base_to_keys.get(cand, ()):
+            val = row.get(col_str)
+            if val is not None:
+                sval = str(val).strip()
+                if sval and sval.lower() not in ("nan", "none", "null", "<na>"):
+                    short_name = col_str.split(".")[-1].strip()
+                    return short_name, sval
+
+    # Fallback: any column ending in _ID / _NUMBER / _NO
+    for col in row.keys():
+        col_str = str(col)
+        if col_str.startswith("_"):
+            continue
+        base = col_str.split(".")[-1].strip().upper()
+        if base.endswith(("_ID", "_NUMBER", "_NO")) and not any(
+            ign in base for ign in ("COUNTRY", "STATE", "TAX", "LANGUAGE", "REGION")
+        ):
+            val = row.get(col_str)
+            if val is not None:
+                sval = str(val).strip()
+                if sval and sval.lower() not in ("nan", "none", "null", "<na>"):
+                    return col_str.split(".")[-1].strip(), sval
+
+    return "", ""
+
+
+def format_row_primary_key(row: Optional[Dict[str, Any]], target_object: Optional[str] = None) -> str:
+    """Return concise 'KEY_FIELD: KEY_VALUE' or 'KEY_VALUE' label for display."""
+    pk_field, pk_val = extract_row_primary_key(row, target_object)
+    if pk_field and pk_val:
+        return f"{pk_field}: {pk_val}"
+    return pk_val or ""
+
+
 def make_dataset_key(
     stage: str,
     project_id: Optional[str],
@@ -132,6 +204,187 @@ def resolve_object_id(client: Any, target_object: Optional[str]) -> Optional[str
     return None
 
 
+def _clean_col_name(col: Any) -> str:
+    return re.sub(r"^\[\d+\]\s*", "", str(col or "")).strip()
+
+
+def _is_blank_cell(val: Any) -> bool:
+    if val is None:
+        return True
+    s = str(val).strip()
+    return s == "" or s.lower() in ("nan", "none", "null", "<na>")
+
+
+def deduplicate_column_names(
+    columns: Sequence[Any],
+    available_keys: Optional[Sequence[Any]] = None,
+) -> tuple[List[str], Dict[str, str]]:
+    """
+    Collapse duplicate bare vs table-qualified (e.g. 'ADDRESS1' vs 'HZ_LOCATIONS.ADDRESS1')
+    and case/prefix duplicates while preserving order. Returns (unique_cols, alias_map).
+    """
+    raw_cols = [str(c) for c in columns if c is not None and str(c) != ""]
+    if not raw_cols:
+        return [], {}
+
+    avail_set = {str(k) for k in available_keys} if available_keys is not None else None
+    avail_lower = {k.lower(): k for k in (avail_set or set())}
+
+    # Step 1: Resolve exact clean-name duplicates (prefer unprefixed name over '[0] NAME', or existing in avail_set)
+    by_clean_lower: Dict[str, List[str]] = {}
+    for col in raw_cols:
+        if col.startswith("_"):
+            continue
+        by_clean_lower.setdefault(_clean_col_name(col).lower(), []).append(col)
+
+    clean_canon: Dict[str, str] = {}
+    alias_map: Dict[str, str] = {}
+    step1_cols: List[str] = []
+
+    for col in raw_cols:
+        if col.startswith("_"):
+            step1_cols.append(col)
+            continue
+        cl = _clean_col_name(col).lower()
+        if cl not in clean_canon:
+            candidates = by_clean_lower[cl]
+            # Prefer unprefixed variant (no leading [n]) and exact casing present in available_keys
+            best = candidates[0]
+            for c in candidates:
+                if not re.match(r"^\[\d+\]\s*", c) and (avail_set is None or c in avail_set):
+                    best = c
+                    break
+            clean_canon[cl] = best
+            step1_cols.append(best)
+        target = clean_canon[cl]
+        if col != target:
+            alias_map[col] = target
+
+    # Step 2: Collapse bare unqualified columns when a matching 'TABLE.FIELD' qualified column exists
+    qualified_by_base: Dict[str, List[str]] = {}
+    for col in step1_cols:
+        if col.startswith("_"):
+            continue
+        cleaned = _clean_col_name(col)
+        if "." in cleaned:
+            base_upper = cleaned.split(".")[-1].strip().upper()
+            qualified_by_base.setdefault(base_upper, []).append(col)
+
+    final_cols: List[str] = []
+    seen_final: set[str] = set()
+
+    for col in step1_cols:
+        if col.startswith("_"):
+            if col not in seen_final:
+                seen_final.add(col)
+                final_cols.append(col)
+            continue
+
+        cleaned = _clean_col_name(col)
+        if "." not in cleaned:
+            base_upper = cleaned.upper()
+            qual_matches = qualified_by_base.get(base_upper, [])
+            if qual_matches:
+                # If available_keys is supplied and NONE of qual_matches exist in available_keys
+                # while this bare column DOES exist, keep bare and skip qualified instead.
+                if avail_set is not None and not any(q in avail_set or q.lower() in avail_lower for q in qual_matches):
+                    if col not in seen_final:
+                        seen_final.add(col)
+                        final_cols.append(col)
+                    for q in qual_matches:
+                        alias_map[q] = col
+                    continue
+                # Otherwise collapse bare column into the first qualified counterpart
+                alias_map[col] = qual_matches[0]
+                continue
+
+        if col not in seen_final:
+            seen_final.add(col)
+            final_cols.append(col)
+
+    # Filter any qualified col whose bare counterpart won when avail_set lacked the qualified col
+    final_cols = [alias_map.get(c, c) for c in final_cols]
+    deduped_final: List[str] = []
+    seen_out: set[str] = set()
+    for c in final_cols:
+        if c not in seen_out:
+            seen_out.add(c)
+            deduped_final.append(c)
+
+    # Propagate transitive aliases (e.g. old -> step1 -> final)
+    for k in list(alias_map.keys()):
+        v = alias_map[k]
+        while v in alias_map and alias_map[v] != v:
+            v = alias_map[v]
+        alias_map[k] = v
+
+    return deduped_final, alias_map
+
+
+def deduplicate_dataset_columns(
+    rows: List[Dict[str, Any]],
+    tables: Optional[List[Dict[str, Any]]] = None,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Remove duplicate bare vs qualified (e.g. 'ADDRESS1' vs 'HZ_LOCATIONS.ADDRESS1')
+    and case-duplicate columns across both dataset rows and staged table metadata.
+    """
+    clean_tables: List[Dict[str, Any]] = []
+    rows_alias: Dict[str, str] = {}
+    cleaned_rows = rows
+
+    if rows:
+        ordered_keys: List[str] = []
+        seen_keys: set[str] = set()
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            for k in r.keys():
+                ks = str(k)
+                if ks not in seen_keys:
+                    seen_keys.add(ks)
+                    ordered_keys.append(ks)
+
+        kept_cols, rows_alias = deduplicate_column_names(ordered_keys)
+        if rows_alias:
+            kept_set = set(kept_cols)
+            new_rows: List[Dict[str, Any]] = []
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                out: Dict[str, Any] = {}
+                # Copy canonical kept keys in deterministic order first
+                for k, v in r.items():
+                    ks = str(k)
+                    if ks in kept_set and ks not in rows_alias:
+                        out[ks] = v
+                # Merge non-empty values from dropped duplicate aliases when canonical is blank
+                for dup_k, target_k in rows_alias.items():
+                    if dup_k in r:
+                        dup_val = r[dup_k]
+                        if _is_blank_cell(out.get(target_k)) and not _is_blank_cell(dup_val):
+                            out[target_k] = dup_val
+                new_rows.append(out)
+            cleaned_rows = new_rows
+
+    for tbl in tables or []:
+        if not isinstance(tbl, dict):
+            continue
+        raw_tcols = [rows_alias.get(str(c), str(c)) for c in (tbl.get("columns") or [])]
+        deduped_tcols, _ = deduplicate_column_names(raw_tcols)
+        clean_tables.append({**tbl, "columns": deduped_tcols})
+
+    return cleaned_rows, clean_tables
+
+
+_DATA_STAGES = {
+    "source", "extract", "extracted",
+    "harmonize", "harmonized",
+    "cleanse", "cleansed",
+    "transform", "transformed",
+}
+
+
 def cache_stage_dataset(
     stage: str,
     project_id: Optional[str],
@@ -142,9 +395,13 @@ def cache_stage_dataset(
     meta: Optional[Dict[str, Any]] = None,
     extra: str = "",
 ) -> Dict[str, Any]:
+    clean_rows = rows if isinstance(rows, list) else []
+    clean_tables = tables if isinstance(tables, list) else []
+    if str(stage or "").strip().lower() in _DATA_STAGES:
+        clean_rows, clean_tables = deduplicate_dataset_columns(clean_rows, clean_tables)
     bundle = {
-        "rows": rows if isinstance(rows, list) else [],
-        "tables": tables if isinstance(tables, list) else [],
+        "rows": clean_rows,
+        "tables": clean_tables,
         "meta": meta or {},
     }
     if project_id:
@@ -163,13 +420,20 @@ def load_stage_dataset(
     extra: str = "",
 ) -> Dict[str, Any]:
     mc = mock_cycle or "mock-0"
+    st_lower = str(stage or "").strip().lower()
     key = make_dataset_key(stage, project_id, target_object, mc, extra=extra)
     if prefer_cache:
         cached = get_cached(key)
         if cached is not None:
+            if st_lower in _DATA_STAGES:
+                c_rows, c_tables = deduplicate_dataset_columns(
+                    cached.get("rows") or [], cached.get("tables") or []
+                )
+                cached["rows"] = c_rows
+                cached["tables"] = c_tables
             return cached
 
-    table_name = STAGE_TABLE_MAP.get(str(stage or "").strip().lower())
+    table_name = STAGE_TABLE_MAP.get(st_lower)
     if not table_name or not client or not project_id:
         return {"rows": [], "tables": [], "meta": {}}
 
@@ -198,15 +462,26 @@ def load_stage_dataset(
 
         raw_payload = res.data[0].get("payload")
         if isinstance(raw_payload, dict) and ("rows" in raw_payload or "tables" in raw_payload):
-            bundle = {
-                "rows": raw_payload.get("rows") or [],
-                "tables": raw_payload.get("tables") or [],
-                "meta": raw_payload.get("meta") or {},
-            }
+            loaded_rows = raw_payload.get("rows") or []
+            loaded_tables = raw_payload.get("tables") or []
+            loaded_meta = raw_payload.get("meta") or {}
         elif isinstance(raw_payload, list):
-            bundle = {"rows": raw_payload, "tables": [], "meta": {}}
+            loaded_rows = raw_payload
+            loaded_tables = []
+            loaded_meta = {}
         else:
-            bundle = {"rows": [], "tables": [], "meta": {}}
+            loaded_rows = []
+            loaded_tables = []
+            loaded_meta = {}
+
+        if st_lower in _DATA_STAGES:
+            loaded_rows, loaded_tables = deduplicate_dataset_columns(loaded_rows, loaded_tables)
+
+        bundle = {
+            "rows": loaded_rows,
+            "tables": loaded_tables,
+            "meta": loaded_meta,
+        }
 
         if bundle["rows"]:
             set_cached(key, bundle)

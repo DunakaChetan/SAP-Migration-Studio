@@ -13,6 +13,7 @@ from services.cleanser_dynamic_rules import save_rules, normalize_dynamic_rule
 from services.dynamic_guardrails import validate_validation_condition_ast
 from services.dataset_store import (
     cache_stage_dataset,
+    extract_row_primary_key,
     get_cached,
     load_stage_dataset,
     resolve_object_id,
@@ -221,7 +222,7 @@ def _build_error_report(
 
     error_report: List[Dict[str, Any]] = []
     for v in slim_validated:
-        pk_val = str(v.get("primary_key") or f"Row #{int(v.get('idx') or 0) + 1}")
+        pk_val = str(v.get("primary_key") or "")
         row_num = int(v.get("idx") or 0) + 1
         for iss in (v.get("errs") or []) + (v.get("warns") or []):
             r_code = str(iss.get("rule") or "")
@@ -510,11 +511,13 @@ def export_validation_errors_csv(
         for v in filtered:
             idx = int(v.get("idx") or 0)
             src = source_rows[idx] if 0 <= idx < len(source_rows) and isinstance(source_rows[idx], dict) else {}
+            pk_val = str(v.get("primary_key") or "").strip()
+            if not pk_val and src:
+                _, pk_val = extract_row_primary_key(src, target_object)
             err_str = "; ".join(f"[{e.get('f')}] {e.get('m')}" for e in (v.get("errs") or []))
             warn_str = "; ".join(f"[{w.get('f')}] {w.get('m')}" for w in (v.get("warns") or []))
             row_out = {
-                "Row": idx + 1,
-                "Primary_Key": v.get("primary_key", ""),
+                "Primary_Key": pk_val,
                 "Status": v.get("st", ""),
                 "Errors": err_str,
                 "Warnings": warn_str,

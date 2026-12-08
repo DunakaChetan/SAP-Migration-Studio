@@ -648,6 +648,7 @@ def _build_prepared_export(
                 if mc["max_len"] and len(val) > mc["max_len"]:
                     length_overflows.append({
                         "row": row_idx,
+                        "primary_key": primary_key_val,
                         "field": mc["field"],
                         "actual_len": len(val),
                         "max_len": mc["max_len"],

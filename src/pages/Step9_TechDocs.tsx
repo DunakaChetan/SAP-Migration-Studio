@@ -6,6 +6,7 @@ import { useMigration } from '@/store/migration-store';
 import { useToast } from '@/components/ui/toast';
 import { dl, esc } from '@/lib/utils';
 import { OBJS, DMC_COLS } from '@/data/sap-schemas';
+import { resolveItemKey } from '@/components/shared/TableFilterToolbar';
 import { PageLayout, PageGrid, GridCol, Badge, Card, CardHeader, CardBody, Button, EmptyState } from '@/components/shared';
 import {
   Download, FileSpreadsheet, FileText, Share2, Mail, Copy, Check,
@@ -607,6 +608,8 @@ export function Step9TechDocs() {
         field: item.field,
         old_value: item.old,
         new_value: item.new,
+        primary_key: item.primary_key,
+        pk_field: item.pk_field,
         status: 'APPLIED'
       });
     });
@@ -1263,15 +1266,16 @@ export function Step9TechDocs() {
         doc.rect(14, yPos, pageWidth - 28, 7, 'F');
         doc.setFontSize(8);
         doc.setTextColor(71, 85, 105);
-        doc.text('Row #', 18, yPos + 5);
-        doc.text('Field', 32, yPos + 5);
-        doc.text('Severity', 70, yPos + 5);
-        doc.text('Reason / Issue Details', 95, yPos + 5);
+        doc.text('Primary Key', 18, yPos + 5);
+        doc.text('Field', 55, yPos + 5);
+        doc.text('Severity', 85, yPos + 5);
+        doc.text('Reason / Issue Details', 108, yPos + 5);
         yPos += 7;
 
         doc.setFont('helvetica', 'normal');
         let renderedCount = 0;
         validationFailures.slice(0, 40).forEach((v: any) => {
+          const pkLabel = v.primary_key || (v.row ? resolveItemKey({ idx: 0 }, [v.row], state.obj).pkValue : '') || 'N/A';
           [...(v.errs || []), ...(v.warns || [])].forEach((e: any) => {
             if (renderedCount >= 40) return;
             renderedCount++;
@@ -1281,12 +1285,12 @@ export function Step9TechDocs() {
               doc.rect(14, yPos, pageWidth - 28, 6, 'F');
             }
             doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-            doc.text(`#${v.idx + 1}`, 18, yPos + 4.5);
-            doc.text(String(e.f || '').substring(0, 18), 32, yPos + 4.5);
+            doc.text(String(pkLabel).substring(0, 18), 18, yPos + 4.5);
+            doc.text(String(e.f || '').substring(0, 15), 55, yPos + 4.5);
             doc.setTextColor(e.sev === 'ERROR' ? 220 : 245, e.sev === 'ERROR' ? 38 : 158, e.sev === 'ERROR' ? 38 : 11);
-            doc.text(String(e.sev || 'ERR'), 70, yPos + 4.5);
+            doc.text(String(e.sev || 'ERR'), 85, yPos + 4.5);
             doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-            doc.text(String(e.m || '').substring(0, 55), 95, yPos + 4.5);
+            doc.text(String(e.m || '').substring(0, 48), 108, yPos + 4.5);
             yPos += 6;
           });
         });
@@ -1302,16 +1306,17 @@ export function Step9TechDocs() {
 
   const downloadValidationReport = () => {
     if (state.validated && state.validated.length > 0) {
-      const rows = ['Row Number,Primary Key Value,Rule Code,Rule Type,Field Name,Severity,Reason,Invalid Value'];
+      const rows = ['Primary Key Value,Rule Code,Rule Type,Field Name,Severity,Reason,Invalid Value'];
       state.validated.forEach((v: any) =>
         [...v.errs, ...v.warns].forEach((e: any) => {
           const isDyn = e.rule.startsWith('DYNAMIC_') || !['REQUIRED_FIELDS', 'FIELD_LENGTH', 'COUNTRY_ISO', 'CURRENCY_ISO', 'NUMERIC_ID', 'EMAIL_FORMAT', 'DATE_FORMAT'].includes(e.rule);
           const ruleType = isDyn ? 'Dynamic AI Rule' : 'Standard SAP Rule';
-          let val = v.row ? v.row[e.f] : '';
-          const pkValue = (v.primary_key || (v.row && (v.row.KUNNR || v.row.LIFNR || v.row.MATNR)) || `#${v.idx + 1}`).toString().replace(/"/g, "'");
+          const val = v.row ? v.row[e.f] : '';
+          const resolvedPk = v.primary_key || (v.row ? resolveItemKey({ idx: 0 }, [v.row], state.obj).pkValue : '') || 'N/A';
+          const pkValue = String(resolvedPk).replace(/"/g, "'");
           const cleanVal = String(val ?? '').replace(/"/g, "'");
           const cleanMsg = String(e.m ?? '').replace(/"/g, "'");
-          rows.push(`${v.idx + 1},"${pkValue}","${e.rule}","${ruleType}","${e.f}","${e.sev}","${cleanMsg}","${cleanVal}"`);
+          rows.push(`"${pkValue}","${e.rule}","${ruleType}","${e.f}","${e.sev}","${cleanMsg}","${cleanVal}"`);
         })
       );
       if (rows.length > 1) {
@@ -1321,10 +1326,11 @@ export function Step9TechDocs() {
       }
     }
     if (validationFailures.length > 0) {
-      const csvLines = ['Row_Number,Primary_Key,Rule_Code,Field_Name,Severity,Status,Reason'];
+      const csvLines = ['Primary_Key,Rule_Code,Field_Name,Severity,Status,Reason'];
       validationFailures.forEach((v: any) => {
+        const pkValue = v.primary_key || (v.row ? resolveItemKey({ idx: 0 }, [v.row], state.obj).pkValue : '') || 'N/A';
         [...(v.errs || []), ...(v.warns || [])].forEach((e: any) => {
-          csvLines.push(`${v.idx + 1},"${esc(v.primary_key || '')}","${esc(e.rule)}","${esc(e.f)}","${e.sev}","FAILED","${esc(e.m)}"`);
+          csvLines.push(`"${esc(String(pkValue))}","${esc(e.rule)}","${esc(e.f)}","${e.sev}","FAILED","${esc(e.m)}"`);
         });
       });
       if (csvLines.length > 1) {
@@ -1416,11 +1422,11 @@ export function Step9TechDocs() {
         doc.rect(14, yPos, pageWidth - 28, 7, 'F');
         doc.setFontSize(8);
         doc.setTextColor(71, 85, 105);
-        doc.text('Phase / Rule', 18, yPos + 5);
-        doc.text('Row #', 60, yPos + 5);
-        doc.text('Field', 75, yPos + 5);
-        doc.text('Original Value', 110, yPos + 5);
-        doc.text('Cleansed Value', 145, yPos + 5);
+        doc.text('Phase / Rule', 16, yPos + 5);
+        doc.text('Primary Key', 52, yPos + 5);
+        doc.text('Field', 84, yPos + 5);
+        doc.text('Original Value', 112, yPos + 5);
+        doc.text('Cleansed Value', 146, yPos + 5);
         doc.text('Status', 180, yPos + 5);
         yPos += 7;
 
@@ -1431,15 +1437,16 @@ export function Step9TechDocs() {
             doc.setFillColor(tableAltRowBg[0], tableAltRowBg[1], tableAltRowBg[2]);
             doc.rect(14, yPos, pageWidth - 28, 6, 'F');
           }
+          const pkVal = resolveItemKey(f, state.cleaned, state.obj).pkValue || 'N/A';
           doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-          doc.text(String(f.rule_code || f.phase || '').substring(0, 18), 18, yPos + 4.5);
-          doc.text(`#${f.row || idx + 1}`, 60, yPos + 4.5);
+          doc.text(String(f.rule_code || f.phase || '').substring(0, 17), 16, yPos + 4.5);
+          doc.text(String(pkVal).substring(0, 16), 52, yPos + 4.5);
           doc.setTextColor(79, 70, 229);
-          doc.text(String(f.field || '').substring(0, 14), 75, yPos + 4.5);
+          doc.text(String(f.field || '').substring(0, 13), 84, yPos + 4.5);
           doc.setTextColor(220, 38, 38);
-          doc.text(String(f.old_value ?? '').substring(0, 15), 110, yPos + 4.5);
+          doc.text(String(f.old_value ?? '').substring(0, 15), 112, yPos + 4.5);
           doc.setTextColor(16, 185, 129);
-          doc.text(String(f.new_value ?? '').substring(0, 15), 145, yPos + 4.5);
+          doc.text(String(f.new_value ?? '').substring(0, 15), 146, yPos + 4.5);
           doc.setTextColor(16, 185, 129);
           doc.text('APPLIED', 180, yPos + 4.5);
           yPos += 6;
@@ -1463,9 +1470,10 @@ export function Step9TechDocs() {
       toast('Step 6: Cleansing Summary exported successfully!', 'ok');
       return;
     }
-    let csv = 'Index,Phase,Rule_Code,Row_Number,Field_Name,Original_Value,Cleansed_Value,Status\n';
+    let csv = 'Index,Phase,Rule_Code,Primary_Key,Field_Name,Original_Value,Cleansed_Value,Status\n';
     cleansingFixes.forEach((f: any, idx: number) => {
-      csv += `${idx + 1},"${esc(f.phase || 'Cleanse')}","${esc(f.rule_code || '')}",${f.row || 'N/A'},"${esc(f.field || '')}","${esc(String(f.old_value ?? ''))}","${esc(String(f.new_value ?? ''))}","${f.status || 'APPLIED'}"\n`;
+      const pkVal = resolveItemKey(f, state.cleaned, state.obj).pkValue || 'N/A';
+      csv += `${idx + 1},"${esc(f.phase || 'Cleanse')}","${esc(f.rule_code || '')}","${esc(pkVal)}","${esc(f.field || '')}","${esc(String(f.old_value ?? ''))}","${esc(String(f.new_value ?? ''))}","${f.status || 'APPLIED'}"\n`;
     });
     dl(csv, `Step6_Cleansing_Audit_Log_${cleanObj}.csv`, 'text/csv');
     toast('Step 6: Cleansing Audit Log exported successfully!', 'ok');
@@ -1519,18 +1527,18 @@ export function Step9TechDocs() {
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(11);
       doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-      doc.text('1. Detailed Transformation Registry (Row-Level Audit)', 14, yPos);
+      doc.text('1. Detailed Transformation Registry (Record-Level Audit)', 14, yPos);
       yPos += 6;
 
       doc.setFillColor(tableHeaderBg[0], tableHeaderBg[1], tableHeaderBg[2]);
       doc.rect(14, yPos, pageWidth - 28, 7, 'F');
       doc.setFontSize(8);
       doc.setTextColor(71, 85, 105);
-      doc.text('Row #', 18, yPos + 5);
-      doc.text('Target Table', 36, yPos + 5);
-      doc.text('Field', 75, yPos + 5);
-      doc.text('Original Value', 110, yPos + 5);
-      doc.text('Transformed Value', 150, yPos + 5);
+      doc.text('Primary Key', 16, yPos + 5);
+      doc.text('Target Table', 50, yPos + 5);
+      doc.text('Field', 85, yPos + 5);
+      doc.text('Original Value', 118, yPos + 5);
+      doc.text('Transformed Value', 154, yPos + 5);
       yPos += 7;
 
       doc.setFont('helvetica', 'normal');
@@ -1540,15 +1548,16 @@ export function Step9TechDocs() {
           doc.setFillColor(tableAltRowBg[0], tableAltRowBg[1], tableAltRowBg[2]);
           doc.rect(14, yPos, pageWidth - 28, 6, 'F');
         }
+        const pkVal = resolveItemKey(item, state.transformed, state.obj).pkValue || 'N/A';
         doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-        doc.text(`#${item.row || idx + 1}`, 18, yPos + 4.5);
-        doc.text(String(item.target_table || 'SAP_TARGET').substring(0, 16), 36, yPos + 4.5);
+        doc.text(String(pkVal).substring(0, 18), 16, yPos + 4.5);
+        doc.text(String(item.target_table || 'SAP_TARGET').substring(0, 16), 50, yPos + 4.5);
         doc.setTextColor(124, 58, 237);
-        doc.text(String(item.field || '').substring(0, 16), 75, yPos + 4.5);
+        doc.text(String(item.field || '').substring(0, 15), 85, yPos + 4.5);
         doc.setTextColor(220, 38, 38);
-        doc.text(String(item.old_value ?? '').substring(0, 16), 110, yPos + 4.5);
+        doc.text(String(item.old_value ?? '').substring(0, 16), 118, yPos + 4.5);
         doc.setTextColor(124, 58, 237);
-        doc.text(String(item.new_value ?? '').substring(0, 16), 150, yPos + 4.5);
+        doc.text(String(item.new_value ?? '').substring(0, 16), 154, yPos + 4.5);
         yPos += 6;
       });
 
@@ -1570,9 +1579,10 @@ export function Step9TechDocs() {
       toast('Step 7: Transformation Summary exported successfully!', 'ok');
       return;
     }
-    let csv = 'Index,Target_Table,Field_Name,Row_Index,Original_Value,Transformed_Value,Status\n';
+    let csv = 'Index,Target_Table,Field_Name,Primary_Key,Original_Value,Transformed_Value,Status\n';
     transformationAuditLog.forEach((item: any, idx: number) => {
-      csv += `${idx + 1},"${esc(item.target_table || 'SAP_TARGET')}","${esc(item.field || '')}",${item.row || 'N/A'},"${esc(String(item.old_value ?? ''))}","${esc(String(item.new_value ?? ''))}","TRANSFORMED"\n`;
+      const pkVal = resolveItemKey(item, state.transformed, state.obj).pkValue || 'N/A';
+      csv += `${idx + 1},"${esc(item.target_table || 'SAP_TARGET')}","${esc(item.field || '')}","${esc(pkVal)}","${esc(String(item.old_value ?? ''))}","${esc(String(item.new_value ?? ''))}","TRANSFORMED"\n`;
     });
     dl(csv, `Step7_Transformation_Audit_Report_${cleanObj}.csv`, 'text/csv');
     toast('Step 7: Transformation Audit Report exported successfully!', 'ok');
@@ -2736,7 +2746,7 @@ export function Step9TechDocs() {
                       <thead className="sticky top-0 bg-[var(--bg-secondary)] shadow-sm">
                         <tr>
                           <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Phase / Rule</th>
-                          <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Row #</th>
+                          <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Key</th>
                           <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Field</th>
                           <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Original Value</th>
                           <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Cleansed Value</th>
@@ -2747,7 +2757,7 @@ export function Step9TechDocs() {
                         {cleansingFixes.slice(0, 30).map((f: any, i: number) => (
                           <tr key={i} className="hover:bg-[var(--bg-tertiary)]/50">
                             <td className="px-3 py-1.5 font-bold text-[var(--text-primary)]">{f.rule_code || f.phase}</td>
-                            <td className="px-3 py-1.5 font-mono text-[10px] text-[var(--text-tertiary)]">#{f.row || i + 1}</td>
+                            <td className="px-3 py-1.5 font-mono text-[10px] font-bold text-indigo-600 dark:text-indigo-400">{resolveItemKey(f, state.cleaned, state.obj).pkValue || '—'}</td>
                             <td className="px-3 py-1.5 font-mono font-bold text-violet-600 dark:text-violet-400">{f.field}</td>
                             <td className="px-3 py-1.5 font-mono text-red-500 line-through max-w-[120px] truncate">{String(f.old_value ?? '')}</td>
                             <td className="px-3 py-1.5 font-mono text-emerald-600 dark:text-emerald-400 font-bold max-w-[140px] truncate">{String(f.new_value ?? '')}</td>
@@ -2847,7 +2857,7 @@ export function Step9TechDocs() {
                         <tr>
                           <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Target Table</th>
                           <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Field</th>
-                          <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Row #</th>
+                          <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Key</th>
                           <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Original Value</th>
                           <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Transformed Value</th>
                           <th className="px-3 py-2 text-left font-mono text-[9.5px] uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">Status</th>
@@ -2858,7 +2868,7 @@ export function Step9TechDocs() {
                           <tr key={i} className="hover:bg-[var(--bg-tertiary)]/50">
                             <td className="px-3 py-1.5 font-mono text-[10px] text-[var(--text-tertiary)]">{item.target_table || 'SAP_TARGET'}</td>
                             <td className="px-3 py-1.5 font-mono font-bold text-violet-600 dark:text-violet-400">{item.field}</td>
-                            <td className="px-3 py-1.5 font-mono text-[10px] text-[var(--text-tertiary)]">#{item.row || i + 1}</td>
+                            <td className="px-3 py-1.5 font-mono text-[10px] font-bold text-indigo-600 dark:text-indigo-400">{resolveItemKey(item, state.transformed, state.obj).pkValue || '—'}</td>
                             <td className="px-3 py-1.5 font-mono text-red-500 line-through max-w-[120px] truncate">{String(item.old_value ?? '')}</td>
                             <td className="px-3 py-1.5 font-mono text-purple-600 dark:text-purple-400 font-bold max-w-[140px] truncate">{String(item.new_value ?? '')}</td>
                             <td className="px-3 py-1.5">

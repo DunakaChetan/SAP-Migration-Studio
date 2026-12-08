@@ -47,15 +47,10 @@ function formatTransformRuleName(rawCode: string, field: string, phase: string):
 
 function buildTransformRuleGroups(
   auditLog: any[],
-  transformedRows: Record<string, any>[]
+  transformedRows: Record<string, any>[],
+  targetObject?: string
 ): RuleImpactGroup[] {
   if (!Array.isArray(auditLog) || auditLog.length === 0) return [];
-  const sampleRow = transformedRows[0] || {};
-  const pkCol = Object.keys(sampleRow).find((k) =>
-    /^(kunnr|lifnr|matnr|partner|bukrs|customer_number|supplier_number|material_number|.*_id)$/i.test(
-      k.includes('.') ? k.split('.').pop() || k : k
-    )
-  );
 
   const map = new Map<string, {
     ruleName: string;
@@ -82,22 +77,17 @@ function buildTransformRuleGroups(
       map.set(ruleName, acc);
     }
 
-    const rowNum = Number(item.row);
-    const rowObj = Number.isFinite(rowNum) && rowNum >= 1 ? transformedRows[rowNum - 1] : undefined;
-    const pkVal =
-      pkCol && rowObj && rowObj[pkCol] != null && String(rowObj[pkCol]).trim() !== ''
-        ? `${pkCol}=${String(rowObj[pkCol])}`
-        : undefined;
+    const { pkField, pkValue } = resolveItemKey(item, transformedRows, targetObject);
+    const pkVal = pkValue ? `${pkField && pkField !== 'Key' ? pkField : 'Key'}=${pkValue}` : undefined;
 
     acc.changes.push({
-      row: item.row ?? '—',
       pk: pkVal,
       field,
       oldValue: oldStr,
       newValue: newStr,
       phase,
     });
-    if (item.row != null) acc.rows.add(String(item.row));
+    if (item.row != null || pkValue) acc.rows.add(String(item.row ?? pkValue));
     if (field) acc.fields.add(field);
   }
 
@@ -118,7 +108,7 @@ import {
   Save, Check, Bot, Sparkles, X, Trash2, Pencil, Plus, Layers,
   ListFilter, CheckSquare, Square, RotateCcw
 } from 'lucide-react';
-import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData } from '@/components/shared/TableFilterToolbar';
+import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, resolveItemKey } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 
@@ -255,37 +245,28 @@ function TransformationReportCard({
   const filteredAuditLog = expandedAuditLog.filter((item: any) => {
     if (!auditSearch) return true;
     const s = auditSearch.toLowerCase();
+    const { pkValue } = resolveItemKey(item, transformedRows, targetObject);
     return (
       item.field?.toLowerCase().includes(s) ||
       item.target_table?.toLowerCase().includes(s) ||
       item.old_value?.toLowerCase().includes(s) ||
       item.new_value?.toLowerCase().includes(s) ||
-      String(item.row).includes(s)
+      pkValue.toLowerCase().includes(s)
     );
   });
 
   const exportTransformCSV = () => {
     try {
-      const getPkInfo = (rowIndex: number) => {
-        const rowObj = transformedRows[rowIndex - 1] || transformedRows[rowIndex];
-        if (!rowObj) return { pkField: 'Row', pkValue: `#${rowIndex}` };
-        const fallbackKeys = ['KUNNR', 'CUSTOMER_ID', 'LIFNR', 'VENDOR_ID', 'MATNR', 'MATERIAL_ID'];
-        for (const fk of fallbackKeys) {
-          if (rowObj[fk] !== undefined && rowObj[fk] !== null && String(rowObj[fk]).trim() !== '') {
-            return { pkField: fk, pkValue: rowObj[fk] };
-          }
-        }
-        return { pkField: 'Row', pkValue: `#${rowIndex}` };
-      };
-
-      const csvLines = ['Index,Target_Table,Field_Name,Row_Index,PK_Field,PK_Value,Original_Value,Transformed_Value'];
+      const csvLines = ['Index,Target_Table,Field_Name,PK_Field,PK_Value,Original_Value,Transformed_Value'];
       expandedAuditLog.forEach((item: any, idx: number) => {
-        const pk = getPkInfo(item.row || 1);
+        const pk = resolveItemKey(item, transformedRows, targetObject);
         const safeTable = (item.target_table || '').replace(/"/g, '""');
         const safeField = (item.field || '').replace(/"/g, '""');
+        const safePkField = (pk.pkField || 'Key').replace(/"/g, '""');
+        const safePkValue = (pk.pkValue || 'N/A').replace(/"/g, '""');
         const safeOld = `"${(item.old_value || '').toString().replace(/"/g, '""')}"`;
         const safeNew = `"${(item.new_value || '').toString().replace(/"/g, '""')}"`;
-        csvLines.push(`${idx + 1},"${safeTable}","${safeField}",${item.row || 'N/A'},"${pk.pkField}","${pk.pkValue}",${safeOld},${safeNew}`);
+        csvLines.push(`${idx + 1},"${safeTable}","${safeField}","${safePkField}","${safePkValue}",${safeOld},${safeNew}`);
       });
       dl(csvLines.join('\n'), `Transformation_Audit_${targetObject || 'Data'}.csv`, 'text/csv');
       toast('Transformation Report CSV exported successfully!', 'ok');
@@ -296,17 +277,6 @@ function TransformationReportCard({
 
   const exportTransformPDF = () => {
     try {
-      const getPkInfo = (rowIndex: number) => {
-        const rowObj = transformedRows[rowIndex - 1] || transformedRows[rowIndex];
-        if (!rowObj) return { pkField: 'Row', pkValue: `#${rowIndex}` };
-        const fallbackKeys = ['KUNNR', 'CUSTOMER_ID', 'LIFNR', 'VENDOR_ID', 'MATNR', 'MATERIAL_ID'];
-        for (const fk of fallbackKeys) {
-          if (rowObj[fk] !== undefined && rowObj[fk] !== null && String(rowObj[fk]).trim() !== '') {
-            return { pkField: fk, pkValue: rowObj[fk] };
-          }
-        }
-        return { pkField: 'Row', pkValue: `#${rowIndex}` };
-      };
 
       const doc = new jsPDF('p', 'mm', 'a4');
       const pageWidth = doc.internal.pageSize.getWidth();
@@ -361,19 +331,18 @@ function TransformationReportCard({
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(12);
       doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-      doc.text('1. Detailed Transformation Registry (Row-Level Audit)', 14, yPos);
+      doc.text('1. Detailed Transformation Registry (Record-Level Audit)', 14, yPos);
       yPos += 8;
 
       doc.setFillColor(tableHeaderBg[0], tableHeaderBg[1], tableHeaderBg[2]);
       doc.rect(14, yPos, pageWidth - 28, 6.5, 'F');
       doc.setFontSize(8);
       doc.setTextColor(71, 85, 105);
-      doc.text('Row', 16, yPos + 4.5);
-      doc.text('Primary Key', 28, yPos + 4.5);
-      doc.text('Table', 65, yPos + 4.5);
-      doc.text('Field', 95, yPos + 4.5);
-      doc.text('Old Value', 125, yPos + 4.5);
-      doc.text('New Value', 165, yPos + 4.5);
+      doc.text('Primary Key', 16, yPos + 4.5);
+      doc.text('Table', 56, yPos + 4.5);
+      doc.text('Field', 90, yPos + 4.5);
+      doc.text('Old Value', 122, yPos + 4.5);
+      doc.text('New Value', 162, yPos + 4.5);
       yPos += 6.5;
 
       doc.setFont('helvetica', 'normal');
@@ -384,19 +353,18 @@ function TransformationReportCard({
           doc.rect(14, yPos, pageWidth - 28, 5.5, 'F');
         }
 
-        const pk = getPkInfo(item.row || 1);
+        const pk = resolveItemKey(item, transformedRows, targetObject);
 
         doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-        doc.text(String(item.row), 16, yPos + 4);
-        doc.text(String(pk.pkValue || pk.pkField).substring(0, 20), 28, yPos + 4);
+        doc.text(String(pk.pkValue || 'N/A').substring(0, 22), 16, yPos + 4);
         doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text(String(item.target_table).substring(0, 15), 65, yPos + 4);
+        doc.text(String(item.target_table).substring(0, 16), 56, yPos + 4);
         doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-        doc.text(String(item.field).substring(0, 15), 95, yPos + 4);
+        doc.text(String(item.field).substring(0, 16), 90, yPos + 4);
         doc.setTextColor(239, 68, 68); // Red
-        doc.text(String(item.old_value || '(empty)').substring(0, 20), 125, yPos + 4);
+        doc.text(String(item.old_value || '(empty)').substring(0, 20), 122, yPos + 4);
         doc.setTextColor(16, 185, 129); // Emerald
-        doc.text(String(item.new_value || '').substring(0, 20), 165, yPos + 4);
+        doc.text(String(item.new_value || '').substring(0, 20), 162, yPos + 4);
 
         yPos += 5.5;
       });
@@ -504,7 +472,7 @@ function TransformationReportCard({
           <RuleImpactBarChart
             title="Transformation Rule Impact"
             subtitle="Click any rule bar to inspect exact before → after field value transformations"
-            groups={buildTransformRuleGroups(summary?.audit_log || [], transformedRows || [])}
+            groups={buildTransformRuleGroups(summary?.audit_log || [], transformedRows || [], targetObject)}
             accentColor="violet"
             emptyMessage="No rule-level field transformations were recorded in this run."
           />
@@ -577,7 +545,7 @@ function TransformationReportCard({
                     type="text"
                     value={auditSearch}
                     onChange={(e) => { setAuditSearch(e.target.value); setAuditPage(1); }}
-                    placeholder="Search audit log by target table, field, old value, or new value..."
+                    placeholder="Search audit log by primary key, target table, field, old value, or new value..."
                     className="w-full text-[11px] pl-8 pr-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] text-[var(--text-primary)] focus:outline-none focus:ring-1 focus:ring-violet-500"
                   />
                 </div>
@@ -592,7 +560,7 @@ function TransformationReportCard({
                   <table className="w-full text-left border-collapse">
                     <thead className="bg-[var(--bg-tertiary)] text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider border-b border-[var(--border)]">
                       <tr>
-                        <th className="py-2.5 px-3">Row #</th>
+                        <th className="py-2.5 px-3">Primary Key</th>
                         <th className="py-2.5 px-3">Phase</th>
                         <th className="py-2.5 px-3">Target SAP Table</th>
                         <th className="py-2.5 px-3">Field Name</th>
@@ -602,9 +570,17 @@ function TransformationReportCard({
                     </thead>
                     <tbody className="divide-y divide-[var(--border)] text-[10.5px] font-mono">
                       {filteredAuditLog.slice((auditPage - 1) * AUDIT_PAGE_SIZE, auditPage * AUDIT_PAGE_SIZE).map((item: any, idx: number) => {
+                        const pk = resolveItemKey(item, transformedRows, targetObject);
                         return (
                           <tr key={item.id ? `${item.id}_${item.target_table}_${idx}` : idx} className="hover:bg-[var(--bg-tertiary)]/40 transition-colors">
-                            <td className="py-2 px-3 font-bold text-[var(--text-secondary)]">#{item.row}</td>
+                            <td className="py-2 px-3 whitespace-nowrap">
+                              <div className="flex flex-col">
+                                <span className="font-bold text-violet-600 dark:text-violet-400">{pk.pkValue || '—'}</span>
+                                {pk.pkField && pk.pkField !== 'Key' && (
+                                  <span className="text-[9px] text-[var(--text-tertiary)]">{pk.pkField}</span>
+                                )}
+                              </div>
+                            </td>
                             <td className="py-2 px-3">
                               <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300">
                                 {item.phase || 'Transform'}

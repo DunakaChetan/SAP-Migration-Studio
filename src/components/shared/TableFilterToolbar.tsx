@@ -25,6 +25,90 @@ export function detectKeyColumns(columns: string[]): string[] {
   return detected.length > 0 ? detected : (columns.length > 0 ? [columns[0]] : []);
 }
 
+const OBJECT_PRIMARY_KEY_ORDER: Record<string, string[]> = {
+  CUSTOMER: ['KUNNR', 'BPEXT', 'CUSTOMER_NUMBER', 'CUSTOMER_ID', 'PARTY_NUMBER', 'ACCOUNT_NUMBER', 'PARTNER'],
+  VENDOR: ['LIFNR', 'BPEXT', 'VENDOR_NUMBER', 'VENDOR_ID', 'SUPPLIER_NUMBER', 'SUPPLIER_ID', 'PARTY_NUMBER', 'PARTNER'],
+  MATERIAL: ['MATNR', 'MATERIAL_NUMBER', 'MATERIAL_ID', 'PART_NUMBER'],
+};
+
+/**
+ * Extract the primary business key field and value from a row without falling back to row index.
+ */
+export function extractRowPrimaryKey(
+  row?: Record<string, any> | null,
+  targetObject?: string
+): { pkField: string; pkValue: string } {
+  if (!row || typeof row !== 'object') return { pkField: '', pkValue: '' };
+  const obj = (targetObject || '').toUpperCase();
+  const objKey = obj.includes('VENDOR') || obj.includes('SUPPLIER')
+    ? 'VENDOR'
+    : obj.includes('MATERIAL')
+      ? 'MATERIAL'
+      : obj.includes('CUSTOMER')
+        ? 'CUSTOMER'
+        : '';
+
+  const candidates = [...(OBJECT_PRIMARY_KEY_ORDER[objKey] || []), ...MAIN_KEY_PATTERNS, 'ID'];
+  const rowKeys = Object.keys(row).filter((k) => !k.startsWith('_'));
+
+  for (const cand of candidates) {
+    const matchKey = rowKeys.find((k) => {
+      const clean = k.replace(/^\[\d+\]\s*/, '').trim().toUpperCase();
+      const short = clean.split('.').pop() || clean;
+      return clean === cand || short === cand;
+    });
+    if (matchKey) {
+      const v = row[matchKey];
+      if (v !== undefined && v !== null) {
+        const s = String(v).trim();
+        if (s && s.toLowerCase() !== 'nan' && s.toLowerCase() !== 'none') {
+          return { pkField: matchKey.split('.').pop()?.trim() || matchKey, pkValue: s };
+        }
+      }
+    }
+  }
+
+  for (const k of detectKeyColumns(rowKeys)) {
+    const v = row[k];
+    if (v !== undefined && v !== null && String(v).trim()) {
+      return { pkField: k.split('.').pop()?.trim() || k, pkValue: String(v).trim() };
+    }
+  }
+
+  return { pkField: '', pkValue: '' };
+}
+
+/**
+ * Resolve a displayable business key for an audit/fix/warning entry using item.primary_key first,
+ * falling back to looking up the row inside preview/state rows.
+ */
+export function resolveItemKey(
+  item: { primary_key?: string; pk?: string; pk_field?: string; row?: number; row_number?: number; idx?: number } | null | undefined,
+  rows?: Record<string, any>[],
+  targetObject?: string
+): { pkField: string; pkValue: string } {
+  if (item?.primary_key && String(item.primary_key).trim()) {
+    return { pkField: item.pk_field || 'Key', pkValue: String(item.primary_key).trim() };
+  }
+  if (item?.pk && String(item.pk).trim()) {
+    const raw = String(item.pk).trim();
+    const sepIdx = raw.includes('=') ? raw.indexOf('=') : raw.indexOf(':');
+    if (sepIdx > 0) {
+      return { pkField: raw.slice(0, sepIdx).trim(), pkValue: raw.slice(sepIdx + 1).trim() };
+    }
+    return { pkField: item.pk_field || 'Key', pkValue: raw };
+  }
+  if (rows && rows.length > 0 && item) {
+    const rowIdx = typeof item.idx === 'number'
+      ? item.idx
+      : (typeof item.row === 'number' && item.row >= 1 ? item.row - 1 : (typeof item.row_number === 'number' && item.row_number >= 1 ? item.row_number - 1 : -1));
+    if (rowIdx >= 0 && rowIdx < rows.length) {
+      return extractRowPrimaryKey(rows[rowIdx], targetObject);
+    }
+  }
+  return { pkField: '', pkValue: '' };
+}
+
 /* ─── Types ─── */
 export interface TableInfo {
   table_name: string;
@@ -189,13 +273,88 @@ const FIELD_SYNONYMS: Record<string, string[]> = {
   erdat: ['erdat', 'creation_date', 'created_date', 'created_at'],
 };
 
+export function dedupeTableColumns(columns: string[], availableKeys?: Set<string>): string[] {
+  if (!Array.isArray(columns) || columns.length === 0) return [];
+  const cleanCol = (c: string) => c.replace(/^\[\d+\]\s*/, '').trim();
+  const availLower = new Map<string, string>();
+  if (availableKeys) {
+    availableKeys.forEach((k) => availLower.set(k.toLowerCase(), k));
+  }
+
+  // Pass 1: Collapse case / [n] prefix duplicates
+  const byCleanLower = new Map<string, string[]>();
+  columns.forEach((c) => {
+    if (!c || c === '_source_name') return;
+    const cl = cleanCol(c).toLowerCase();
+    const list = byCleanLower.get(cl) || [];
+    list.push(c);
+    byCleanLower.set(cl, list);
+  });
+
+  const step1: string[] = [];
+  const seenClean = new Set<string>();
+  columns.forEach((c) => {
+    if (!c || c === '_source_name') return;
+    const cl = cleanCol(c).toLowerCase();
+    if (seenClean.has(cl)) return;
+    seenClean.add(cl);
+    const cands = byCleanLower.get(cl) || [c];
+    const preferred =
+      cands.find((x) => !/^\[\d+\]\s*/.test(x) && (!availableKeys || availableKeys.has(x))) ||
+      cands[0];
+    step1.push(preferred);
+  });
+
+  // Pass 2: Collapse unqualified bare columns that duplicate a qualified TABLE.FIELD column
+  const qualifiedByBase = new Map<string, string[]>();
+  step1.forEach((c) => {
+    const cleaned = cleanCol(c);
+    if (cleaned.includes('.')) {
+      const baseUpper = (cleaned.split('.').pop() || '').trim().toUpperCase();
+      if (baseUpper) {
+        const list = qualifiedByBase.get(baseUpper) || [];
+        list.push(c);
+        qualifiedByBase.set(baseUpper, list);
+      }
+    }
+  });
+
+  const result: string[] = [];
+  const dropQualified = new Set<string>();
+  const keptBare = new Set<string>();
+
+  for (const c of step1) {
+    const cleaned = cleanCol(c);
+    if (!cleaned.includes('.')) {
+      const baseUpper = cleaned.toUpperCase();
+      const qualMatches = qualifiedByBase.get(baseUpper) || [];
+      if (qualMatches.length > 0) {
+        if (
+          availableKeys &&
+          availableKeys.size > 0 &&
+          (availableKeys.has(c) || availLower.has(c.toLowerCase())) &&
+          !qualMatches.some((q) => availableKeys.has(q) || availLower.has(q.toLowerCase()))
+        ) {
+          keptBare.add(c);
+          qualMatches.forEach((q) => dropQualified.add(q));
+          result.push(c);
+        }
+        continue;
+      }
+    }
+    result.push(c);
+  }
+
+  return result.filter((c) => !dropQualified.has(c) || keptBare.has(c));
+}
+
 export function getTableDisplayData(
   table: TableInfo,
   rows: Record<string, any>[],
   mappings: any[] = []
 ): { columns: string[]; rows: Record<string, any>[] } {
   if (!rows || rows.length === 0) {
-    return { columns: table.columns, rows: [] };
+    return { columns: dedupeTableColumns(table.columns), rows: [] };
   }
 
   const sampleRow = rows[0] || {};
@@ -245,10 +404,11 @@ export function getTableDisplayData(
     });
   });
 
-  // For each column defined in table.columns, determine displayCol and actualKey
+  // For each deduplicated column defined in table.columns, determine displayCol and actualKey
+  const dedupedSourceCols = dedupeTableColumns(table.columns, allRowKeysSet);
   const columnBindings: { displayCol: string; actualKey: string }[] = [];
 
-  table.columns.forEach(col => {
+  dedupedSourceCols.forEach(col => {
     const colClean = col.replace(/^\[\d+\]\s*/, '').trim();
     const colBase = colClean.split('.').pop() || '';
     const colLower = col.toLowerCase();
@@ -338,21 +498,36 @@ export function getTableDisplayData(
     columnBindings.push({ displayCol: col, actualKey: col });
   });
 
-  // If table had NO matching columns at all in rowKeys, fallback to all rowKeys
-  const matchedCount = columnBindings.filter(b => allRowKeysSet.has(b.actualKey) || sampleRow[b.actualKey] !== undefined).length;
+  // Deduplicate bindings so two source/SAP columns never project the same target column twice
+  const uniqueBindings: { displayCol: string; actualKey: string }[] = [];
+  const seenDisplayCols = new Set<string>();
+  const seenActualKeys = new Set<string>();
+  for (const b of columnBindings) {
+    const dispLow = b.displayCol.toLowerCase();
+    const actLow = b.actualKey.toLowerCase();
+    const actExists = allRowKeysSet.has(b.actualKey) || sampleRow[b.actualKey] !== undefined;
+    if (seenDisplayCols.has(dispLow)) continue;
+    if (actExists && seenActualKeys.has(actLow)) continue;
+    seenDisplayCols.add(dispLow);
+    if (actExists) seenActualKeys.add(actLow);
+    uniqueBindings.push(b);
+  }
+
+  // If table had NO matching columns at all in rowKeys, fallback to deduplicated rowKeys
+  const matchedCount = uniqueBindings.filter(b => allRowKeysSet.has(b.actualKey) || sampleRow[b.actualKey] !== undefined).length;
   if (matchedCount === 0 && rowKeys.length > 0) {
     return {
-      columns: rowKeys,
+      columns: dedupeTableColumns(rowKeys.filter(k => !k.startsWith('_')), allRowKeysSet),
       rows: rows
     };
   }
 
-  const finalColumns = columnBindings.map(b => b.displayCol);
+  const finalColumns = uniqueBindings.map(b => b.displayCol);
 
   // Normalize rows so row[displayCol] = row[actualKey], with fallback for empty values from synonym columns
   const normalizedRows = rows.map(r => {
     const projected: Record<string, any> = {};
-    columnBindings.forEach(b => {
+    uniqueBindings.forEach(b => {
       let val = r[b.actualKey] !== undefined ? r[b.actualKey] : (r[b.displayCol] ?? '');
       // If value is empty or undefined, try fallback synonyms for this column
       if (val === '' || val === null || val === undefined || String(val).trim() === '' || String(val).trim().toLowerCase() === 'nan') {

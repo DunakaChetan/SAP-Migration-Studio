@@ -2,6 +2,7 @@ import re
 import random
 from typing import Dict, List, Any, Optional
 
+from services.dataset_store import extract_row_primary_key
 from services.dynamic_guardrails import validate_validation_condition_ast
 
 # SAP schemas
@@ -321,12 +322,22 @@ class ValidationAgent:
         return key_map.get(obj.upper(), "")
 
     def _primary_key_value(self, row: Dict[str, Any], obj: str) -> str:
-        pk_field = self._primary_key_field(obj)
-        if not pk_field:
-            return ""
-        smart_row = row if isinstance(row, SmartRow) else SmartRow(row)
-        value = smart_row.get(pk_field, "")
-        return str(value).strip() if value is not None else ""
+        _, pk_val = self._primary_key_pair(row, obj)
+        return pk_val
+
+    def _primary_key_pair(self, row: Dict[str, Any], obj: str) -> tuple[str, str]:
+        raw_dict = row._data if isinstance(row, SmartRow) else (row if isinstance(row, dict) else {})
+        pk_field, pk_val = extract_row_primary_key(raw_dict, obj)
+        if pk_val:
+            return pk_field, pk_val
+        fallback_field = self._primary_key_field(obj)
+        if fallback_field:
+            smart_row = row if isinstance(row, SmartRow) else SmartRow(raw_dict)
+            value = smart_row.get(fallback_field, "")
+            sval = str(value).strip() if value is not None else ""
+            if sval:
+                return fallback_field, sval
+        return fallback_field, ""
     def run_validation(
         self,
         obj: str,
@@ -435,10 +446,12 @@ class ValidationAgent:
             else:
                 st = "PASS"
 
+            pk_field, pk_val = self._primary_key_pair(row, obj)
             validated.append({
                 "idx": idx,
                 "row": row,
-                "primary_key": self._primary_key_value(row, obj),
+                "primary_key": pk_val,
+                "pk_field": pk_field,
                 "errs": active_errs,
                 "warns": active_warns,
                 "st": st,
@@ -449,6 +462,8 @@ class ValidationAgent:
                 val = smart_row.get(actual_f, "")
                 rule_failures[issue["rule"]].append({
                     "idx": idx,
+                    "primary_key": pk_val,
+                    "pk_field": pk_field,
                     "field": actual_f,
                     "value": val,
                     "message": issue["m"],

@@ -25,6 +25,7 @@ import pandas as pd
 from services.supabase_client import supabase_service
 from services.dataset_store import (
     cache_stage_dataset,
+    deduplicate_dataset_columns,
     get_cached,
     load_stage_dataset,
     paginate_rows,
@@ -407,6 +408,8 @@ async def run_harmonization_multi_flow(
             extracted_tables = []
         else:
             raise HTTPException(400, "Invalid extracted data format in database.")
+
+        extracted_rows, extracted_tables = deduplicate_dataset_columns(extracted_rows, extracted_tables)
 
         if not extracted_rows:
             raise HTTPException(400, "Extracted data records are empty.")

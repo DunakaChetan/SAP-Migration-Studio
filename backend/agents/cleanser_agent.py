@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from services.cleanser_dynamic_rules import get_relevant_rules_for_cleanser
+from services.dataset_store import extract_row_primary_key
 from services.dynamic_guardrails import (
     validate_cleansing_fixer_ast,
     UNSAFE_DEFAULT_FIELDS,
@@ -406,10 +407,14 @@ class CleaningSummary:
         field_name: str,
         old_value: Any,
         new_value: Any,
+        primary_key: str = "",
+        pk_field: str = "",
     ) -> None:
         item = {
             "rule_code": rule_code,
             "row": row_number,
+            "primary_key": primary_key,
+            "pk_field": pk_field,
             "field": field_name,
             "old": _stringify(old_value),
             "new": _stringify(new_value),
@@ -786,14 +791,25 @@ def _normalize_date(value: Any) -> str | None:
     return None
 
 
-def _warn_skipped(summary: CleaningSummary, rule_code: str, row_number: int, field_name: str, reason: str) -> None:
-    detail = f"row {row_number}, field {field_name} requires manual review - {reason}"
+def _warn_skipped(
+    summary: CleaningSummary,
+    rule_code: str,
+    row_number: int,
+    field_name: str,
+    reason: str,
+    primary_key: str = "",
+    pk_field: str = "",
+) -> None:
+    key_label = f"{pk_field or 'Key'} {primary_key}".strip() if primary_key else "record"
+    detail = f"{key_label}, field {field_name} requires manual review - {reason}"
     for w in summary.warnings:
         if isinstance(w, dict) and w.get("row") == row_number and w.get("field") == field_name and w.get("rule_code") == rule_code:
             return
     summary.warnings.append({
         "rule_code": rule_code,
         "row": row_number,
+        "primary_key": primary_key,
+        "pk_field": pk_field,
         "field": field_name,
         "reason": reason,
         "message": f"{rule_code}: {detail}"
@@ -2114,7 +2130,9 @@ def apply_validation_fixes(
             continue
         fixer = VALIDATION_FIXERS.get(rule_code)
         if fixer is None:
-            summary.warnings.append(f"No validation fixer registered for {rule_code}; skipped row {issue.get('row')}.")
+            summary.warnings.append(
+                f"No validation fixer registered for {rule_code}; skipped key {issue.get('primary_key_value') or 'record'}."
+            )
             continue
 
         issue["resolved_row_index"] = resolved_idx
@@ -2223,6 +2241,22 @@ def run_cleanser(
 
     # 3. Standard cleanser rules (skipping suppressed or user-disabled rules)
     apply_cleanser_rules(df, summary, summary.execution_plan, standard_rules_config=standard_rules_config)
+
+    # 4. Attach primary business keys to all fix items and warnings for full dataset traceability
+    if not df.empty:
+        row_dicts = df.to_dict(orient="records")
+        row_pks = [extract_row_primary_key(r, target_object) for r in row_dicts]
+        for bucket in (summary.dynamic_fixes, summary.validation_fixes, summary.cleanser_fixes, summary.warnings):
+            for entry in bucket:
+                if not isinstance(entry, dict):
+                    continue
+                r_num = entry.get("row")
+                if isinstance(r_num, int) and 1 <= r_num <= len(row_pks):
+                    pk_f, pk_v = row_pks[r_num - 1]
+                    if pk_v and not entry.get("primary_key"):
+                        entry["primary_key"] = pk_v
+                    if pk_f and not entry.get("pk_field"):
+                        entry["pk_field"] = pk_f
 
     export_cleaned_csv(df, output_csv_path)
 

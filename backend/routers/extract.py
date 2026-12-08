@@ -15,6 +15,7 @@ from agents.extract_agent import ExtractAgent
 from services.supabase_client import supabase_service
 from services.dataset_store import (
     cache_stage_dataset,
+    deduplicate_dataset_columns,
     load_stage_dataset,
     paginate_rows,
     parse_csv_param,
@@ -285,6 +286,9 @@ async def upload_file(
 
         headers = list(df.columns)
         data = df.to_dict(orient="records")
+        data, _ = deduplicate_dataset_columns(data)
+        if data:
+            headers = [k for k in data[0].keys()]
         total_rows = len(data)
 
         if project_id and (not limit):
@@ -480,6 +484,9 @@ async def upload_merge(
         merged_df = merged_df.fillna("").replace(["nan", "None", "<NA>"], "")
         headers = list(merged_df.columns)
         data = merged_df.to_dict(orient="records")
+        data, _ = deduplicate_dataset_columns(data)
+        if data:
+            headers = [k for k in data[0].keys()]
         total_rows = len(data)
 
         if project_id:
@@ -573,10 +580,16 @@ def execute_file_extraction(req: ExecuteFileRequest):
                         return str(v)
             return ""
 
-        # Manually apply transformations
+        # Manually apply transformations in-place without duplicating TABLE.FIELD as bare FIELD
         harmonized_results = []
         for row in raw_data:
             harmonized_row = dict(row)
+            key_by_lower: Dict[str, str] = {str(k).lower(): str(k) for k in harmonized_row.keys()}
+            key_by_short_lower: Dict[str, str] = {}
+            for k in harmonized_row.keys():
+                ks = re.sub(r"^\[\d+\]\s*", "", str(k)).strip().split(".")[-1].lower()
+                key_by_short_lower.setdefault(ks, str(k))
+
             for m in req.mappings:
                 src_full = m.get('src')
                 if not src_full:
@@ -597,7 +610,6 @@ def execute_file_extraction(req: ExecuteFileRequest):
                     val = raw_val.strip().upper()
                 elif transform == 'date8':
                     s = raw_val.strip()
-                    import re
                     m1 = re.match(r"^(\d{1,2})[/\-](\d{1,2})[/\-](\d{4})$", s)
                     m2 = re.match(r"^(\d{4})[/\-](\d{1,2})[/\-](\d{1,2})$", s)
                     if m1:
@@ -609,12 +621,22 @@ def execute_file_extraction(req: ExecuteFileRequest):
                 else:
                     val = raw_val
                 
-                harmonized_row[src_full] = val
-                src_short = src_full.split(".")[-1]
-                if src_short != src_full:
-                    harmonized_row[src_short] = val
+                src_clean = re.sub(r"^\[\d+\]\s*", "", str(src_full)).strip()
+                src_short = src_clean.split(".")[-1]
+                target_key = (
+                    src_full if src_full in harmonized_row
+                    else key_by_lower.get(src_full.lower())
+                    or key_by_lower.get(src_clean.lower())
+                    or key_by_short_lower.get(src_short.lower())
+                    or src_full
+                )
+                harmonized_row[target_key] = val
+                key_by_lower[target_key.lower()] = target_key
+                key_by_short_lower.setdefault(src_short.lower(), target_key)
 
             harmonized_results.append(harmonized_row)
+
+        harmonized_results, _ = deduplicate_dataset_columns(harmonized_results)
         
         quality_report = agent.generate_eda_quality_report(
             harmonized_results=harmonized_results,
@@ -690,6 +712,10 @@ def save_extraction(req: SaveExtractionRequest):
             if tables_to_save is None:
                 tables_to_save = cached.get("tables", [])
 
+        payload_rows, tables_to_save = deduplicate_dataset_columns(
+            payload_rows or [], tables_to_save or []
+        )
+
         # Delete old extraction if any for this mock cycle
         client.table("extracted_data") \
             .delete() \
@@ -721,7 +747,7 @@ def save_extraction(req: SaveExtractionRequest):
             tables=tables_to_save or [],
         )
         
-        return {"status": "success", "message": "Extraction saved to database.", "total_rows": len(payload_rows or [])}
+        return {"status": "success", "message": "Extraction saved to database.", "total_rows": len(payload_rows or []), "tables": tables_to_save}
     except HTTPException:
         raise
     except Exception as e:

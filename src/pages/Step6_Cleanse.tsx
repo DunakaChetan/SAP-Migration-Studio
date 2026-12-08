@@ -19,7 +19,7 @@ import {
   Search, FileText, Sliders, FileJson, FileSpreadsheet, ChevronLeft, ChevronRight, RotateCcw, Pencil,
   ShieldAlert
 } from 'lucide-react';
-import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData } from '@/components/shared/TableFilterToolbar';
+import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, resolveItemKey } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 
@@ -32,6 +32,8 @@ interface FixItem {
   field: string;
   old: string;
   new: string;
+  primary_key?: string;
+  pk_field?: string;
 }
 
 interface FixGroup {
@@ -73,6 +75,8 @@ interface AuditLogEntry {
   old_value: string;
   new_value: string;
   status: string;
+  primary_key?: string;
+  pk_field?: string;
 }
 
 interface WarningItem {
@@ -83,6 +87,7 @@ interface WarningItem {
   message: string;
   current_value?: string;
   primary_key?: string;
+  pk_field?: string;
 }
 
 interface CleanserSummary {
@@ -208,10 +213,20 @@ function formatCleanseRuleName(
   return shortField ? `${category} · ${shortField}` : category;
 }
 
-function exportAuditLogCSV(summary: CleanserSummary, projectName: string, targetObject: string): string {
+function formatAuditKey(
+  item: { primary_key?: string; pk?: string; pk_field?: string; row?: number; row_number?: number; idx?: number },
+  rows?: Record<string, any>[],
+  targetObject?: string
+): string {
+  const { pkField, pkValue } = resolveItemKey(item, rows, targetObject);
+  if (!pkValue) return 'N/A';
+  return pkField && pkField !== 'Key' ? `${pkField}=${pkValue}` : pkValue;
+}
+
+function exportAuditLogCSV(summary: CleanserSummary, projectName: string, targetObject: string, cleanedRows?: Record<string, any>[]): string {
   const timestamp = new Date().toISOString();
   const lines = [
-    `Timestamp,Project Name,Target Object,Phase,Rule Code,Row Number,Field Name,Original Value,Cleansed Value,Status`
+    `Timestamp,Project Name,Target Object,Phase,Rule Code,Primary Key,Field Name,Original Value,Cleansed Value,Status`
   ];
 
   const appendFixes = (phase: string, items?: FixItem[]) => {
@@ -219,7 +234,8 @@ function exportAuditLogCSV(summary: CleanserSummary, projectName: string, target
       const rawOld = String(item.old ?? '');
       const rawNew = String(item.new ?? '');
       if (rawOld !== rawNew) {
-        lines.push(`"${timestamp}","${projectName}","${targetObject}","${phase}","${item.rule_code || 'RULE'}",${item.row},"${item.field}",${formatCsvVal(rawOld)},${formatCsvVal(rawNew)},"APPLIED"`);
+        const keyStr = formatAuditKey(item, cleanedRows, targetObject).replace(/"/g, '""');
+        lines.push(`"${timestamp}","${projectName}","${targetObject}","${phase}","${item.rule_code || 'RULE'}","${keyStr}","${item.field}",${formatCsvVal(rawOld)},${formatCsvVal(rawNew)},"APPLIED"`);
       }
     });
   };
@@ -233,7 +249,7 @@ function exportAuditLogCSV(summary: CleanserSummary, projectName: string, target
 
 function exportExecutiveSummaryCSV(summary: CleanserSummary, projectName: string, targetObject: string, cleanedRows?: Record<string, any>[]): string {
   const lines: string[] = [
-    `Category,Phase,Rule Code,Row Number,Field Name,Original Value,Cleansed Value,Reason / Status`
+    `Category,Phase,Rule Code,Primary Key,Field Name,Original Value,Cleansed Value,Reason / Status`
   ];
 
   const appendItems = (category: string, phase: string, items?: FixItem[]) => {
@@ -241,7 +257,8 @@ function exportExecutiveSummaryCSV(summary: CleanserSummary, projectName: string
       const rawOld = String(item.old ?? '');
       const rawNew = String(item.new ?? '');
       if (rawOld !== rawNew) {
-        lines.push(`"${category}","${phase}","${item.rule_code || 'RULE'}",${item.row},"${item.field}",${formatCsvVal(rawOld)},${formatCsvVal(rawNew)},"APPLIED"`);
+        const keyStr = formatAuditKey(item, cleanedRows, targetObject).replace(/"/g, '""');
+        lines.push(`"${category}","${phase}","${item.rule_code || 'RULE'}","${keyStr}","${item.field}",${formatCsvVal(rawOld)},${formatCsvVal(rawNew)},"APPLIED"`);
       }
     });
   };
@@ -252,17 +269,18 @@ function exportExecutiveSummaryCSV(summary: CleanserSummary, projectName: string
   appendItems('Manual Remediation', 'Manual Fix', summary.manual_fixes?.items);
 
   (summary.warnings || []).forEach((w: any) => {
-    const rowNum = typeof w === 'object' && w && typeof w.row === 'number' ? w.row : 'N/A';
+    const rowNum = typeof w === 'object' && w && typeof w.row === 'number' ? w.row : null;
     const field = typeof w === 'object' && w ? (w.field || 'GENERAL') : 'GENERAL';
     const ruleCode = typeof w === 'object' && w ? (w.rule_code || 'WARNING') : 'WARNING';
     const reason = String(typeof w === 'object' && w ? (w.reason || w.message || '') : w).replace(/"/g, '""');
+    const keyStr = (typeof w === 'object' && w ? formatAuditKey(w, cleanedRows, targetObject) : 'N/A').replace(/"/g, '""');
 
-    let origVal = '';
-    if (typeof rowNum === 'number' && rowNum > 0 && cleanedRows && cleanedRows[rowNum - 1] && field && field !== 'GENERAL') {
+    let origVal = typeof w === 'object' && w && w.current_value !== undefined ? String(w.current_value) : '';
+    if (!origVal && typeof rowNum === 'number' && rowNum > 0 && cleanedRows && cleanedRows[rowNum - 1] && field && field !== 'GENERAL') {
       origVal = String(cleanedRows[rowNum - 1][field] ?? '');
     }
 
-    lines.push(`"Manual Review Warning","Warning","${ruleCode}",${rowNum},"${field}",${formatCsvVal(origVal)},"(Pending Manual Fix)","${reason}"`);
+    lines.push(`"Manual Review Warning","Warning","${ruleCode}","${keyStr}","${field}",${formatCsvVal(origVal)},"(Pending Manual Fix)","${reason}"`);
   });
 
   return lines.join('\n');
@@ -474,64 +492,32 @@ export function Step6Cleanse() {
     const list: AuditLogEntry[] = [];
     const now = new Date().toLocaleTimeString();
 
-    (summary.dynamic_fixes?.items || []).forEach((item, i) => {
-      list.push({
-        id: `dyn_${i}`,
-        timestamp: now,
-        phase: 'Dynamic AI Rule',
-        rule_code: item.rule_code || 'DYNAMIC_RULE',
-        row: item.row,
-        field: item.field,
-        old_value: String(item.old ?? ''),
-        new_value: String(item.new ?? ''),
-        status: 'APPLIED'
+    const pushBucket = (prefix: string, phase: string, defaultCode: string, items?: FixItem[]) => {
+      (items || []).forEach((item, i) => {
+        const resolved = resolveItemKey(item, cleanedRows, state.obj);
+        list.push({
+          id: `${prefix}_${i}`,
+          timestamp: now,
+          phase,
+          rule_code: item.rule_code || defaultCode,
+          row: item.row,
+          field: item.field,
+          old_value: String(item.old ?? ''),
+          new_value: String(item.new ?? ''),
+          status: 'APPLIED',
+          primary_key: resolved.pkValue || undefined,
+          pk_field: resolved.pkField || undefined,
+        });
       });
-    });
+    };
 
-    (summary.validation_fixes?.items || []).forEach((item, i) => {
-      list.push({
-        id: `val_${i}`,
-        timestamp: now,
-        phase: 'Validation Fix',
-        rule_code: item.rule_code || 'VALIDATION_FIX',
-        row: item.row,
-        field: item.field,
-        old_value: String(item.old ?? ''),
-        new_value: String(item.new ?? ''),
-        status: 'APPLIED'
-      });
-    });
-
-    (summary.cleanser_fixes?.items || []).forEach((item, i) => {
-      list.push({
-        id: `cls_${i}`,
-        timestamp: now,
-        phase: 'Cleanser Normalization',
-        rule_code: item.rule_code || 'CLEANSER_RULE',
-        row: item.row,
-        field: item.field,
-        old_value: String(item.old ?? ''),
-        new_value: String(item.new ?? ''),
-        status: 'APPLIED'
-      });
-    });
-
-    (summary.manual_fixes?.items || []).forEach((item, i) => {
-      list.push({
-        id: `man_${i}`,
-        timestamp: now,
-        phase: 'Manual Fix',
-        rule_code: item.rule_code || 'MANUAL_OVERRIDE',
-        row: item.row,
-        field: item.field,
-        old_value: String(item.old ?? ''),
-        new_value: String(item.new ?? ''),
-        status: 'APPLIED'
-      });
-    });
+    pushBucket('dyn', 'Dynamic AI Rule', 'DYNAMIC_RULE', summary.dynamic_fixes?.items);
+    pushBucket('val', 'Validation Fix', 'VALIDATION_FIX', summary.validation_fixes?.items);
+    pushBucket('cls', 'Cleanser Normalization', 'CLEANSER_RULE', summary.cleanser_fixes?.items);
+    pushBucket('man', 'Manual Fix', 'MANUAL_OVERRIDE', summary.manual_fixes?.items);
 
     return list;
-  }, [summary]);
+  }, [summary, cleanedRows, state.obj]);
 
   const filteredAuditItems = useMemo(() => {
     return allAuditItems.filter((item) => {
@@ -549,7 +535,8 @@ export function Step6Cleanse() {
         item.rule_code.toLowerCase().includes(q) ||
         item.old_value.toLowerCase().includes(q) ||
         item.new_value.toLowerCase().includes(q) ||
-        String(item.row).includes(q);
+        (item.primary_key || '').toLowerCase().includes(q) ||
+        (item.pk_field || '').toLowerCase().includes(q);
 
       return matchPhase && matchQuery;
     });
@@ -580,6 +567,7 @@ export function Step6Cleanse() {
         message: w.message || w.reason || 'Requires manual verification',
         current_value: w.current_value,
         primary_key: w.primary_key,
+        pk_field: w.pk_field,
       } as WarningItem;
     });
   }, [rawWarnings]);
@@ -622,20 +610,17 @@ export function Step6Cleanse() {
           acc = { ruleName, category: bucket.category, changes: [], rows: new Set(), fields: new Set() };
           map.set(ruleName, acc);
         }
-        const rowNum = Number(item.row);
-        const rowObj = Number.isFinite(rowNum) && rowNum >= 1 ? cleanedRows[rowNum - 1] : undefined;
-        const pkVal = primaryKeyCol && rowObj && rowObj[primaryKeyCol] != null && String(rowObj[primaryKeyCol]).trim() !== ''
-          ? `${primaryKeyCol}=${String(rowObj[primaryKeyCol])}`
-          : undefined;
+        const { pkField, pkValue } = resolveItemKey(item, cleanedRows, state.obj);
+        const pkLabelField = pkField && pkField !== 'Key' ? pkField : (primaryKeyCol || 'Key');
+        const pkVal = pkValue ? `${pkLabelField}=${pkValue}` : undefined;
         acc.changes.push({
-          row: item.row ?? '—',
           pk: pkVal,
           field,
           oldValue: oldStr,
           newValue: newStr,
           phase: bucket.category,
         });
-        if (item.row != null) acc.rows.add(String(item.row));
+        if (item.row != null || pkValue) acc.rows.add(String(item.row ?? pkValue));
         if (field) acc.fields.add(field);
       }
     }
@@ -650,7 +635,7 @@ export function Step6Cleanse() {
         changes: acc.changes,
       }))
       .sort((a, b) => b.totalChanges - a.totalChanges);
-  }, [summary, cleanedRows, cleanserDynamicRules, state.dynamicRules, standardRules]);
+  }, [summary, cleanedRows, state.obj, cleanserDynamicRules, state.dynamicRules, standardRules]);
 
   const downloadWarnings = () => {
     if (!warningList.length) return;
@@ -924,7 +909,7 @@ export function Step6Cleanse() {
         yPos += 6;
       }
 
-      // SECTION 4: DETAILED CLEANSING & REMEDIATION AUDIT LOG (ROW-LEVEL AUDIT)
+      // SECTION 4: DETAILED CLEANSING & REMEDIATION AUDIT LOG (RECORD-LEVEL AUDIT)
       if (allAuditItems.length > 0) {
         doc.addPage();
         yPos = 20;
@@ -932,7 +917,7 @@ export function Step6Cleanse() {
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(12);
         doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-        doc.text('4. Detailed Cleansing & Remediation Audit Log (Row-Level Audit)', 14, yPos);
+        doc.text('4. Detailed Cleansing & Remediation Audit Log (Record-Level Audit)', 14, yPos);
         yPos += 8;
 
         // Table Header
@@ -941,7 +926,7 @@ export function Step6Cleanse() {
 
         doc.setFontSize(8);
         doc.setTextColor(71, 85, 105);
-        doc.text('Row / Key', 16, yPos + 5);
+        doc.text('Primary Key', 16, yPos + 5);
         doc.text('Rule Code', 52, yPos + 5);
         doc.text('Field Name', 88, yPos + 5);
         doc.text('Transformation (Old -> New)', 118, yPos + 5);
@@ -960,7 +945,7 @@ export function Step6Cleanse() {
             doc.setFont('helvetica', 'bold');
             doc.setFontSize(8);
             doc.setTextColor(71, 85, 105);
-            doc.text('Row / Key', 16, yPos + 5);
+            doc.text('Primary Key', 16, yPos + 5);
             doc.text('Rule Code', 52, yPos + 5);
             doc.text('Field Name', 88, yPos + 5);
             doc.text('Transformation (Old -> New)', 118, yPos + 5);
@@ -974,10 +959,8 @@ export function Step6Cleanse() {
             doc.rect(14, yPos, pageWidth - 28, 5.5, 'F');
           }
 
-          const rowObj = cleanedRows[item.row - 1] || {};
-          const pkKey = state.obj === 'VENDOR' ? 'LIFNR' : state.obj === 'MATERIAL' ? 'MATNR' : 'KUNNR';
-          const pkVal = rowObj[pkKey] || rowObj[pkKey.toLowerCase()] || rowObj[pkKey.toUpperCase()] || '';
-          const rowIdent = pkVal ? `#${item.row} (${String(pkVal).substring(0, 10)})` : `Row #${item.row}`;
+          const { pkValue } = resolveItemKey(item, cleanedRows, state.obj);
+          const rowIdent = String(pkValue || 'N/A').substring(0, 18);
 
           doc.setFontSize(7.5);
           doc.setTextColor(darkText[0], darkText[1], darkText[2]);
@@ -1859,7 +1842,7 @@ export function Step6Cleanse() {
                                 <div className="space-y-1 font-mono text-[10px]">
                                   {itemsDisp.map((item, idx) => (
                                     <div key={idx} className="flex items-center justify-between p-1.5 rounded bg-[var(--bg-tertiary)]/60 gap-1.5">
-                                      <span className="text-[var(--text-tertiary)] shrink-0 font-bold">Row #{item.row}</span>
+                                      <span className="text-[var(--text-tertiary)] shrink-0 font-bold">{formatAuditKey(item, cleanedRows, state.obj)}</span>
                                       <span className="truncate text-right">
                                         <span className="line-through text-red-500 opacity-80">{String(item.old || '(empty)').slice(0, 14)}</span>
                                         <span className="text-[var(--text-tertiary)]"> → </span>
@@ -1909,7 +1892,7 @@ export function Step6Cleanse() {
                                 <div className="space-y-1 font-mono text-[10px]">
                                   {itemsDisp.map((item, idx) => (
                                     <div key={idx} className="flex items-center justify-between p-1.5 rounded bg-[var(--bg-tertiary)]/60 gap-1.5">
-                                      <span className="text-[var(--text-tertiary)] shrink-0 font-bold">Row #{item.row}</span>
+                                      <span className="text-[var(--text-tertiary)] shrink-0 font-bold">{formatAuditKey(item, cleanedRows, state.obj)}</span>
                                       <span className="truncate text-right">
                                         <span className="line-through text-red-500 opacity-80">{String(item.old || '(empty)').slice(0, 14)}</span>
                                         <span className="text-[var(--text-tertiary)]"> → </span>
@@ -1987,7 +1970,7 @@ export function Step6Cleanse() {
                         <div className="space-y-1 font-mono text-[10px]">
                           {itemsDisp.map((item, idx) => (
                             <div key={idx} className="flex items-center justify-between p-1.5 rounded bg-[var(--bg-tertiary)]/60 gap-1.5">
-                              <span className="text-[var(--text-tertiary)] shrink-0 font-bold">Row #{item.row}</span>
+                              <span className="text-[var(--text-tertiary)] shrink-0 font-bold">{formatAuditKey(item, cleanedRows, state.obj)}</span>
                               <span className="truncate text-right">
                                 <span className="line-through text-red-500 opacity-80">{String(item.old || '(empty)').slice(0, 14)}</span>
                                 <span className="text-[var(--text-tertiary)]"> → </span>
@@ -2067,7 +2050,9 @@ export function Step6Cleanse() {
                                 </span>
                               )}
                             </div>
-                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 shrink-0">Row #{warning.row}</span>
+                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 shrink-0 font-bold">
+                              {formatAuditKey(warning, cleanedRows, state.obj)}
+                            </span>
                           </div>
                           <div className="text-[10px] text-[var(--text-tertiary)]">
                             Field: <strong className="text-[var(--text-primary)]">{warning.field}</strong>
@@ -2110,7 +2095,7 @@ export function Step6Cleanse() {
                   variant="secondary"
                   size="sm"
                   icon={<Download className="w-3 h-3" />}
-                  onClick={() => dl(exportAuditLogCSV(summary, state.projectId || 'Default Project', state.obj || 'Customer Master'), 'cleansing_audit_log.csv', 'text/csv')}
+                  onClick={() => dl(exportAuditLogCSV(summary, state.projectId || 'Default Project', state.obj || 'Customer Master', cleanedRows), 'cleansing_audit_log.csv', 'text/csv')}
                 >
                   Export Audit CSV
                 </Button>
@@ -2137,7 +2122,7 @@ export function Step6Cleanse() {
                       type="text"
                       value={auditSearch}
                       onChange={(e) => { setAuditSearch(e.target.value); setAuditPage(1); }}
-                      placeholder="Search audit log by field, rule code, row #, or value..."
+                      placeholder="Search audit log by primary key, field, rule code, or value..."
                       className="w-full text-[11px] pl-8 pr-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] text-[var(--text-primary)] focus:outline-none focus:ring-1 focus:ring-violet-500"
                     />
                   </div>
@@ -2173,7 +2158,7 @@ export function Step6Cleanse() {
                     <table className="w-full text-left border-collapse">
                       <thead className="bg-[var(--bg-tertiary)] text-[10px] font-bold text-[var(--text-tertiary)] uppercase tracking-wider border-b border-[var(--border)]">
                         <tr>
-                          <th className="py-2.5 px-3">Record Identifier</th>
+                          <th className="py-2.5 px-3">Primary Key</th>
                           <th className="py-2.5 px-3">Phase</th>
                           <th className="py-2.5 px-3">Rule Code</th>
                           <th className="py-2.5 px-3">Field Name</th>
@@ -2185,17 +2170,17 @@ export function Step6Cleanse() {
                         {paginatedAuditItems.map((item) => {
                           const isDyn = item.phase === 'Dynamic AI Rule';
                           const isVal = item.phase === 'Validation Fix';
-                          const rowObj = cleanedRows[item.row - 1] || {};
-                          const pkKey = state.obj === 'VENDOR' ? 'LIFNR' : state.obj === 'MATERIAL' ? 'MATNR' : 'KUNNR';
-                          const pkVal = rowObj[pkKey] || rowObj[pkKey.toLowerCase()] || rowObj[pkKey.toUpperCase()] || '';
+                          const { pkField, pkValue } = resolveItemKey(item, cleanedRows, state.obj);
                           return (
                             <tr key={item.id} className="hover:bg-[var(--bg-tertiary)]/40 transition-colors">
                               <td className="py-2 px-3 whitespace-nowrap">
                                 <div className="flex flex-col">
-                                  <span className="text-[10.5px] font-bold text-[var(--text-secondary)] font-mono">Row #{item.row}</span>
-                                  {pkVal && (
-                                    <span className="text-[9.5px] font-mono text-violet-600 dark:text-violet-400 font-bold">
-                                      {pkKey}: {pkVal}
+                                  <span className="text-[10.5px] font-bold text-violet-600 dark:text-violet-400 font-mono">
+                                    {pkValue || '—'}
+                                  </span>
+                                  {pkField && pkField !== 'Key' && (
+                                    <span className="text-[9px] font-mono text-[var(--text-tertiary)]">
+                                      {pkField}
                                     </span>
                                   )}
                                 </div>

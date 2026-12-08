@@ -19,6 +19,8 @@ interface RuleFailure {
   value: string;
   message: string;
   severity: string;
+  primary_key?: string;
+  pk_field?: string;
 }
 
 interface RuleReport {
@@ -53,9 +55,9 @@ function buildValidationRuleGroups(
         const fld = f.field || 'General';
         fieldSet.add(fld);
         const entry = rowByIdx.get(f.idx);
-        const pk = entry?.primary_key ? `PK=${entry.primary_key}` : undefined;
+        const rawPk = f.primary_key || entry?.primary_key;
+        const pk = rawPk ? (f.pk_field ? `${f.pk_field}=${rawPk}` : `PK=${rawPk}`) : undefined;
         return {
-          row: typeof f.idx === 'number' ? f.idx + 1 : '—',
           pk,
           field: fld,
           oldValue: String(f.value ?? '').trim() || '(empty)',
@@ -595,7 +597,7 @@ export function Step5Validate() {
   };
 
   function expErrors(): string {
-    const rows = ['Row Number,Primary Key Value,Rule Code,Rule Type,Field Name,Severity,Reason,Invalid Value'];
+    const rows = ['Primary Key Value,Rule Code,Rule Type,Field Name,Severity,Reason,Invalid Value'];
     state.validated.forEach((v) =>
       [...v.errs, ...v.warns].forEach((e) => {
         const isDyn = e.rule.startsWith('DYNAMIC_') || !['REQUIRED_FIELDS', 'FIELD_LENGTH', 'COUNTRY_ISO', 'CURRENCY_ISO', 'NUMERIC_ID', 'EMAIL_FORMAT', 'DATE_FORMAT'].includes(e.rule);
@@ -607,10 +609,10 @@ export function Step5Validate() {
           const matchKey = Object.keys(rowObj).find((k) => k.toLowerCase() === (e.f || '').toLowerCase());
           val = matchKey ? rowObj[matchKey] : '';
         }
-        const pkValue = String((v as any).primary_key || getPrimaryKeyValue(rowObj, state.obj)).replace(/"/g, "'");
+        const pkValue = String((v as any).primary_key || getPrimaryKeyValue(rowObj, state.obj) || 'N/A').replace(/"/g, "'");
         const cleanVal = String(val ?? '').replace(/"/g, "'");
         const cleanMsg = String(e.m ?? '').replace(/"/g, "'");
-        rows.push(`${v.idx + 1},"${pkValue}","${e.rule}","${ruleType}","${e.f}","${e.sev}","${cleanMsg}","${cleanVal}"`);
+        rows.push(`"${pkValue}","${e.rule}","${ruleType}","${e.f}","${e.sev}","${cleanMsg}","${cleanVal}"`);
       })
     );
     return rows.join('\n');
@@ -765,7 +767,7 @@ export function Step5Validate() {
         doc.setFontSize(8);
         doc.setTextColor(71, 85, 105);
         doc.text('Rule Tag', 18, yPos + 4.5);
-        doc.text('Row & Key Info', 55, yPos + 4.5);
+        doc.text('Primary Key', 55, yPos + 4.5);
         doc.text('Field & Invalid Value', 105, yPos + 4.5);
         doc.text('Failure Reason', 150, yPos + 4.5);
         yPos += 6.5;
@@ -780,8 +782,8 @@ export function Step5Validate() {
 
           const { ruleTag, f } = item;
           const rowData = state.validated[f.idx]?.row || {};
-          const pkValue = getPrimaryKeyValue(rowData, state.obj) || 'N/A';
-          const rowKeyText = `Row ${f.idx + 1} [PK: ${pkValue}]`;
+          const pkValue = f.primary_key || (state.validated[f.idx] as any)?.primary_key || getPrimaryKeyValue(rowData, state.obj) || 'N/A';
+          const rowKeyText = String(pkValue);
           const fieldValText = `[${f.field}] = "${f.value}"`;
 
           doc.setFontSize(7.5);
@@ -1261,11 +1263,14 @@ export function Step5Validate() {
                     </div>
                     {r.failures.length > 0 && (
                       <div className="mt-1.5 space-y-0.5">
-                        {r.failures.slice(0, 4).map((f, i) => (
-                          <div key={i} className="text-[10.5px] text-[var(--text-secondary)] font-mono">
-                            #{f.idx + 1} {state.validated[f.idx]?.primary_key ? `[PK: ${state.validated[f.idx].primary_key}]` : ''} <strong>{f.field}</strong>="{String(f.value).slice(0, 24)}" — {f.message}
-                          </div>
-                        ))}
+                        {r.failures.slice(0, 4).map((f, i) => {
+                          const pkLabel = f.primary_key || (state.validated[f.idx] as any)?.primary_key || getPrimaryKeyValue((state.validated[f.idx] as any)?.row || {}, state.obj);
+                          return (
+                            <div key={i} className="text-[10.5px] text-[var(--text-secondary)] font-mono">
+                              {pkLabel ? `[Key: ${pkLabel}] ` : ''}<strong>{f.field}</strong>="{String(f.value).slice(0, 24)}" — {f.message}
+                            </div>
+                          );
+                        })}
                         {r.failures.length > 4 && (
                           <div className="text-[10px] text-[var(--text-tertiary)]">
                             +{r.failures.length - 4} more — see exported report
@@ -1297,12 +1302,16 @@ export function Step5Validate() {
               {has ? (
                   <>
                     <div className="p-4 space-y-1.5">
-                      {paginatedValidated.map((v: any, i: number) => (
-                        <div key={i} className="grid grid-cols-[80px_1fr_70px] gap-3 items-start px-3 py-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)]/30">
-                          <div>
-                            <div className="font-mono text-[11px] text-primary-600 dark:text-primary-400">#{v.idx + 1}</div>
+                      {paginatedValidated.map((v: any, i: number) => {
+                        const keyDisplay = v.primary_key || getPrimaryKeyValue(v.row || {}, state.obj);
+                        return (
+                        <div key={i} className="grid grid-cols-[150px_1fr_70px] gap-3 items-start px-3 py-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-tertiary)]/30">
+                          <div className="min-w-0">
+                            <div className="font-mono text-[11px] font-bold text-primary-600 dark:text-primary-400 truncate" title={keyDisplay || ''}>
+                              {keyDisplay || '—'}
+                            </div>
                             <div className="text-[9.5px] text-[var(--text-tertiary)] mt-0.5 truncate">
-                              {v.primary_key ? `PK: ${v.primary_key}` : Object.values(v.row || {}).filter(Boolean).slice(0, 2).map(String).join(' · ').slice(0, 28)}
+                              {Object.values(v.row || {}).filter(Boolean).slice(0, 2).map(String).join(' · ').slice(0, 28)}
                             </div>
                           </div>
                           <div className="space-y-0.5">
@@ -1316,7 +1325,8 @@ export function Step5Validate() {
                           </div>
                           <Badge variant={v.st === 'ERROR' ? 'red' : v.st === 'WARN' ? 'amber' : 'green'} className="justify-self-end">{v.st}</Badge>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                     <TablePaginationFooter
                       currentPage={resultsPage}

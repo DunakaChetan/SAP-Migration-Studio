@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import ReactECharts from 'echarts-for-react';
 import { jsPDF } from 'jspdf';
-import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData } from '@/components/shared/TableFilterToolbar';
+import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, dedupeTableColumns } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 import { OBJS } from '@/data/sap-schemas';
@@ -38,7 +38,7 @@ function groupRowsBySAPStructure(rows: Record<string, any>[], sapObject: string,
       }
     }
   }
-  const allCols = Array.from(colSet);
+  const allCols = dedupeTableColumns(Array.from(colSet));
 
   const structMap: Record<string, string[]> = {
     'General Data': [],
@@ -98,10 +98,11 @@ function groupRowsBySAPStructure(rows: Record<string, any>[], sapObject: string,
 
   const tables: TableInfo[] = [];
   Object.entries(structMap).forEach(([tableName, cols]) => {
-    if (cols.length > 0) {
+    const cleanCols = dedupeTableColumns(cols);
+    if (cleanCols.length > 0) {
       tables.push({
         table_name: tableName,
-        columns: Array.from(new Set(cols))
+        columns: cleanCols
       });
     }
   });
@@ -160,14 +161,16 @@ export function Step3Extract() {
 
   // Active SAP structure tables for currently selected tab
   const activeTables: TableInfo[] = useMemo(() => {
+    const sanitizeTables = (tbls: TableInfo[]) =>
+      tbls.map(t => ({ ...t, columns: dedupeTableColumns(t.columns || []) })).filter(t => t.columns.length > 0);
     if (activeSourceObj) {
       if (activeSourceObj.extractedTables && activeSourceObj.extractedTables.length > 0) {
-        return activeSourceObj.extractedTables;
+        return sanitizeTables(activeSourceObj.extractedTables);
       }
       return groupRowsBySAPStructure(activeRows, state.obj, activeSourceObj.mapping || state.mapping);
     }
     if (state.extractedTables && state.extractedTables.length > 0) {
-      return state.extractedTables;
+      return sanitizeTables(state.extractedTables);
     }
     return groupRowsBySAPStructure(state.extracted, state.obj, state.mapping);
   }, [activeSourceObj, activeRows, state.extractedTables, state.extracted, state.obj, state.mapping]);
@@ -280,7 +283,11 @@ export function Step3Extract() {
 
     try {
       tick(0, '✓ Packaged extracted relational datasets');
-      const currentTables = (state.extractedTables && state.extractedTables.length > 0) ? state.extractedTables : activeTables;
+      const rawTables = (state.extractedTables && state.extractedTables.length > 0) ? state.extractedTables : activeTables;
+      const currentTables = rawTables.map((t: any) => ({
+        ...t,
+        columns: dedupeTableColumns(t.columns || [])
+      }));
       const res = await fetch(`${import.meta.env.VITE_BACKEND_URL}/api/sap/extract/save`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -294,13 +301,17 @@ export function Step3Extract() {
       });
 
       if (!res.ok) throw new Error('Failed to save data');
+      const saveJson = await res.json().catch(() => ({}));
+      const savedTables = (Array.isArray(saveJson?.tables) && saveJson.tables.length > 0)
+        ? saveJson.tables
+        : currentTables;
 
       tick(1, '✓ Successfully saved to project database');
       tick(2, '✓ Tables ready for Step 4 Harmonization');
       await new Promise(r => setTimeout(r, 300));
 
       hideLoad();
-      dispatch({ type: 'SET_FIELD', field: 'extractedTables', value: currentTables });
+      dispatch({ type: 'SET_FIELD', field: 'extractedTables', value: savedTables });
       dispatch({ type: 'SET_FIELD', field: 'isDataSaved', value: true });
       toast('Extracted data saved to database successfully!', 'ok');
     } catch (err: any) {

@@ -347,8 +347,7 @@ export function RuleImpactBarChart({
         (c.oldValue || '').toLowerCase().includes(q) ||
         (c.newValue || '').toLowerCase().includes(q) ||
         (c.pk || '').toLowerCase().includes(q) ||
-        (c.details || '').toLowerCase().includes(q) ||
-        String(c.row ?? '').toLowerCase().includes(q)
+        (c.details || '').toLowerCase().includes(q)
     );
   }, [selectedRule, modalSearch]);
 
@@ -389,12 +388,11 @@ export function RuleImpactBarChart({
       if (/^0\d+$/.test(s) && s.length > 1) return `="${s}"`;
       return `"${s.replace(/"/g, '""')}"`;
     };
-    const header = 'Rule,Row,Key,Field,Before_Value,After_Value,Details';
+    const header = 'Rule,Key,Field,Before_Value,After_Value,Details';
     const lines = selectedRule.changes.map((c) =>
       [
         escCsv(selectedRule.ruleName),
-        escCsv(c.row ?? ''),
-        escCsv(c.pk ?? ''),
+        escCsv(c.pk || ''),
         escCsv(c.field),
         escCsv(c.oldValue),
         escCsv(c.newValue),
@@ -576,29 +574,29 @@ export function RuleImpactBarChart({
                     setModalSearch(e.target.value);
                     setModalPage(1);
                   }}
-                  placeholder="Search by row #, key, field name, before value, or after value..."
+                  placeholder="Search by key, field name, before value, after value, or details..."
                   className="w-full text-[11.5px] pl-9 pr-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] text-[var(--text-primary)] outline-none focus:border-violet-500"
                 />
               </div>
 
-              {/* Row-Level Changes Table */}
+              {/* Key-Level Changes Table */}
               {pagedChanges.length > 0 ? (
                 <div className="rounded-xl border border-[var(--border)] overflow-hidden bg-[var(--bg-primary)]">
                   <table className="w-full text-left border-collapse">
                     <thead className="bg-[var(--bg-tertiary)] text-[10px] font-bold uppercase tracking-wider text-[var(--text-tertiary)] border-b border-[var(--border)]">
                       <tr>
-                        <th className="py-2.5 px-3">Row #</th>
+                        <th className="py-2.5 px-3">Key</th>
                         <th className="py-2.5 px-3">Field</th>
                         <th className="py-2.5 px-3">{beforeColLabel}</th>
                         <th className="py-2.5 px-3">{afterColLabel}</th>
-                        <th className="py-2.5 px-3">Details / Key</th>
+                        <th className="py-2.5 px-3">Details</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--border)] text-[11px] font-mono">
                       {pagedChanges.map((item, idx) => (
                         <tr key={idx} className="hover:bg-[var(--bg-tertiary)]/40 transition-colors">
                           <td className="py-2 px-3 font-bold text-[var(--text-secondary)] whitespace-nowrap">
-                            {item.row !== undefined && item.row !== '' ? `#${item.row}` : '—'}
+                            {item.pk || '—'}
                           </td>
                           <td className="py-2 px-3 font-bold text-violet-600 dark:text-violet-400 whitespace-nowrap">
                             {item.field || 'General'}
@@ -614,7 +612,7 @@ export function RuleImpactBarChart({
                             </span>
                           </td>
                           <td className="py-2 px-3 text-[10px] text-[var(--text-tertiary)] max-w-xs truncate" title={item.details || item.pk}>
-                            {item.pk ? `${item.pk}` : item.details || item.phase || 'Applied'}
+                            {item.details || item.phase || 'Applied'}
                           </td>
                         </tr>
                       ))}

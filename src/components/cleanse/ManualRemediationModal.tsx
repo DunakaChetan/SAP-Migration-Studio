@@ -116,14 +116,9 @@ const WarningRowCard = React.memo(function WarningRowCard({
       {/* Item Top Info */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200/60 dark:border-slate-800/60 mb-2.5">
         <div className="flex items-center gap-2 flex-wrap">
-          <span className="px-2 py-0.5 rounded-md font-mono text-[10.5px] font-bold bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
-            Row #{warning.row}
+          <span className="px-2 py-0.5 rounded-md font-mono text-[10.5px] font-bold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+            Key: {pkVal || '—'}
           </span>
-          {pkVal && (
-            <span className="px-2 py-0.5 rounded-md font-mono text-[10.5px] font-medium bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-              PK: {pkVal}
-            </span>
-          )}
           <span className="text-[10.5px] font-mono font-semibold text-slate-500 dark:text-slate-400">
             · {warning.rule_code}
           </span>
@@ -431,7 +426,7 @@ export const ManualRemediationModal = React.memo(function ManualRemediationModal
                 type="text"
                 value={modalSearch}
                 onChange={(e) => setModalSearch(e.target.value)}
-                placeholder="Search field, rule, row #, value, PK, or reason..."
+                placeholder="Search key, field, rule, value, or reason..."
                 className="w-full pl-8.5 pr-8 py-1.5 rounded-lg text-[11.5px] bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-amber-500"
               />
               {modalSearch && (

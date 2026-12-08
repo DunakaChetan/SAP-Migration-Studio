@@ -39,6 +39,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 
+from services.dataset_store import extract_row_primary_key
 from services.dynamic_guardrails import (
     validate_harmonization_transform_ast,
     SAFE_DYNAMIC_BUILTINS,
@@ -624,7 +625,8 @@ class HarmonizationAgent:
                     for idx in df.index[diff_mask]:
                         raw = orig_series.at[idx]
                         mapped = transformed_series.at[idx]
-                        self.fix_log.append(f"[{tag}] Row {idx + 1} ({target_col}): '{raw}' → '{mapped}'")
+                        key_tag = self._row_key_info(result, idx, fallback_row=df.loc[idx].to_dict()).strip() or "[Key=(unassigned)]"
+                        self.fix_log.append(f"[{tag}] {key_tag} ({target_col}): '{raw}' → '{mapped}'")
 
         # Collect all mapped source field names (full and base)
         mapped_source_cols = set()
@@ -837,8 +839,9 @@ class HarmonizationAgent:
         if removed > 0:
             self.fix_log.append(f"[EmptyFilter] Removed {removed} fully empty rows")
             for idx in empty_indices:
+                key_tag = self._row_key_info(df, idx).strip() or "[Key=(empty)]"
                 self.fix_log.append(
-                    f"[EmptyFilter::Detail] Row {int(idx) + 1} (Row): '(100% empty)' → 'Removed (Empty Row)'"
+                    f"[EmptyFilter::Detail] {key_tag} (Row): '(100% empty)' → 'Removed (Empty Row)'"
                 )
         self.stats["empty_removed"] = removed
         return df.reset_index(drop=True)
@@ -1078,30 +1081,40 @@ class HarmonizationAgent:
                     first_seen_row[key_tuple] = row_num
             else:
                 key_val = str(df_non_empty.at[idx, key_col]).strip()
-                ctx_str = _row_context_tags(idx, include_key=True)
-                kept_row = first_seen_row.get(key_tuple, "?")
+                ctx_str = _row_context_tags(idx, include_key=True).strip() or f"[{key_col}={key_val}]"
                 self.fix_log.append(
-                    f"[Dedup::Detail] Row {row_num}{ctx_str} ({key_col}): '{key_val}' → 'Removed Duplicate (kept Row {kept_row})'"
+                    f"[Dedup::Detail] {ctx_str} ({key_col}): '{key_val}' → 'Removed Duplicate ({key_col}={key_val})'"
                 )
 
         for idx in df.index[empty_mask]:
-            ctx_str = _row_context_tags(idx, include_key=False)
+            ctx_str = _row_context_tags(idx, include_key=False).strip() or "[Key=(empty)]"
             self.fix_log.append(
-                f"[Dedup::Detail] Row {int(idx) + 1}{ctx_str} ({key_col}): '(empty)' → 'Removed (Empty Key)'"
+                f"[Dedup::Detail] {ctx_str} ({key_col}): '(empty)' → 'Removed (Empty Key)'"
             )
 
         df = df_non_empty[~dup_mask]
         self.stats["deduped"] = removed
         return df.reset_index(drop=True)
 
-    def _row_key_info(self, df: pd.DataFrame, idx: Any) -> str:
-        """Find key field name and value for a row (e.g. KUNNR, LIFNR, MATNR) to enrich log messages."""
-        for col in df.columns:
-            base = col.split(".")[-1].upper() if "." in col else col.upper()
-            if base in ["KUNNR", "LIFNR", "MATNR", "ID", "ACCOUNT_NUMBER", "CUSTOMER_NUMBER", "VENDOR_NUMBER", "MATERIAL_NUMBER"]:
-                val = str(df.at[idx, col]).strip()
-                if val and val != "nan":
-                    return f" [{base}: {val}]"
+    def _row_key_info(
+        self,
+        df: pd.DataFrame,
+        idx: Any,
+        fallback_row: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Return primary business key tag `[KEY_FIELD=KEY_VALUE]` for log entries."""
+        row_dict: Dict[str, Any] = {}
+        try:
+            if df is not None and not df.empty and idx in df.index:
+                row_dict = df.loc[idx].to_dict()
+        except Exception:
+            row_dict = {}
+        target_obj = self.config.sap_object if getattr(self, "config", None) else ""
+        pk_field, pk_val = extract_row_primary_key(row_dict, target_obj)
+        if not pk_val and fallback_row:
+            pk_field, pk_val = extract_row_primary_key(fallback_row, target_obj)
+        if pk_field and pk_val:
+            return f" [{pk_field}={pk_val}]"
         return ""
 
     def _rule_3_country_iso(self, df: pd.DataFrame, target_fields: Optional[List[str]] = None, iso_length: int = 2) -> pd.DataFrame:
@@ -1119,8 +1132,8 @@ class HarmonizationAgent:
                 for idx in df.index[diff_mask]:
                     raw = s_clean.at[idx]
                     mapped = mapped_series.at[idx]
-                    key_info = self._row_key_info(df, idx)
-                    self.fix_log.append(f"[{tag_label}] Row {idx + 1}{key_info} ({col}): '{raw}' → '{mapped}'")
+                    key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                    self.fix_log.append(f"[{tag_label}] {key_info} ({col}): '{raw}' → '{mapped}'")
             df[col] = mapped_series
         return df
 
@@ -1137,8 +1150,8 @@ class HarmonizationAgent:
                 for idx in df.index[diff_mask]:
                     raw = s_clean.at[idx]
                     mapped = mapped_series.at[idx]
-                    key_info = self._row_key_info(df, idx)
-                    self.fix_log.append(f"[Currency→ISO] Row {idx + 1}{key_info} ({col}): '{raw}' → '{mapped}'")
+                    key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                    self.fix_log.append(f"[Currency→ISO] {key_info} ({col}): '{raw}' → '{mapped}'")
             df[col] = mapped_series
         return df
 
@@ -1155,8 +1168,8 @@ class HarmonizationAgent:
                 for idx in df.index[diff_mask]:
                     raw = s_clean.at[idx]
                     mapped = mapped_series.at[idx]
-                    key_info = self._row_key_info(df, idx)
-                    self.fix_log.append(f"[PayTerms→SAP] Row {idx + 1}{key_info} ({col}): '{raw}' → '{mapped}'")
+                    key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                    self.fix_log.append(f"[PayTerms→SAP] {key_info} ({col}): '{raw}' → '{mapped}'")
             df[col] = mapped_series
         return df
 
@@ -1173,8 +1186,8 @@ class HarmonizationAgent:
                 for idx in df.index[diff_mask]:
                     raw = s_clean.at[idx]
                     mapped = mapped_series.at[idx]
-                    key_info = self._row_key_info(df, idx)
-                    self.fix_log.append(f"[MatType→SAP] Row {idx + 1}{key_info} ({col}): '{raw}' → '{mapped}'")
+                    key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                    self.fix_log.append(f"[MatType→SAP] {key_info} ({col}): '{raw}' → '{mapped}'")
             df[col] = mapped_series
         return df
 
@@ -1201,8 +1214,8 @@ class HarmonizationAgent:
                 for idx in df.index[diff_mask]:
                     raw = s.at[idx]
                     mapped = s_clean.at[idx]
-                    key_info = self._row_key_info(df, idx)
-                    self.fix_log.append(f"[WhitespaceTrim::Detail] Row {idx + 1}{key_info} ({col}): '{raw}' → '{mapped}'")
+                    key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                    self.fix_log.append(f"[WhitespaceTrim::Detail] {key_info} ({col}): '{raw}' → '{mapped}'")
             df[col] = s_clean
         return df
 
@@ -1383,8 +1396,8 @@ class HarmonizationAgent:
                 for idx in df.index[diff_mask]:
                     raw = original.at[idx]
                     mapped = formatted.at[idx]
-                    key_info = self._row_key_info(df, idx)
-                    self.fix_log.append(f"[Date→{target_format}::Detail] Row {idx + 1}{key_info} ({col}): '{raw}' → '{mapped}'")
+                    key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                    self.fix_log.append(f"[Date→{target_format}::Detail] {key_info} ({col}): '{raw}' → '{mapped}'")
             df[col] = formatted
         return df
 
@@ -1403,8 +1416,8 @@ class HarmonizationAgent:
                 for idx in df.index[diff_mask]:
                     raw = original.at[idx]
                     mapped = cleaned.at[idx]
-                    key_info = self._row_key_info(df, idx)
-                    self.fix_log.append(f"[PhoneClean::Detail] Row {idx + 1}{key_info} ({col}): '{raw}' → '{mapped}'")
+                    key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                    self.fix_log.append(f"[PhoneClean::Detail] {key_info} ({col}): '{raw}' → '{mapped}'")
             df[col] = cleaned
         return df
 
@@ -1421,8 +1434,8 @@ class HarmonizationAgent:
                 for idx in df.index[diff_mask]:
                     raw = s_clean.at[idx]
                     mapped = mapped_series.at[idx]
-                    key_info = self._row_key_info(df, idx)
-                    self.fix_log.append(f"[UOM→SAP] Row {idx + 1}{key_info} ({col}): '{raw}' → '{mapped}'")
+                    key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                    self.fix_log.append(f"[UOM→SAP] {key_info} ({col}): '{raw}' → '{mapped}'")
             df[col] = mapped_series
         return df
 
@@ -1443,8 +1456,8 @@ class HarmonizationAgent:
                 for idx in df.index[diff_mask]:
                     raw = original.at[idx]
                     mapped = truncated.at[idx]
-                    key_info = self._row_key_info(df, idx)
-                    self.fix_log.append(f"[Trunc35::Detail] Row {idx + 1}{key_info} ({col}): '{raw}' → '{mapped}'")
+                    key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                    self.fix_log.append(f"[Trunc35::Detail] {key_info} ({col}): '{raw}' → '{mapped}'")
             df[col] = truncated
         return df
 
@@ -1580,15 +1593,16 @@ class HarmonizationAgent:
                     # 4. Master Data Preservation Guardrail
                     allowed, reason = check_master_data_preservation(actual_col, old_val, new_val)
                     if not allowed:
-                        self.fix_log.append(f"[DynamicAI] Master data safeguard active for '{actual_col}' (row {idx + 1}): {reason}")
+                        key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                        self.fix_log.append(f"[DynamicAI] Master data safeguard active for '{actual_col}' {key_info}: {reason}")
                         continue
 
                     if new_val != old_val:
                         df.at[idx, actual_col] = new_val
                         changed_count += 1
                         if changed_count <= 5:
-                            key_info = self._row_key_info(df, idx)
-                            self.fix_log.append(f"[DynamicAI] Row {idx + 1}{key_info} ({actual_col}): '{old_val[:30]}' → '{new_val[:30]}'")
+                            key_info = self._row_key_info(df, idx).strip() or "[Key=(unassigned)]"
+                            self.fix_log.append(f"[DynamicAI] {key_info} ({actual_col}): '{old_val[:30]}' → '{new_val[:30]}'")
 
                 # 5. Dataset Invariance Guardrail
                 inv_ok, inv_reason = verify_dataset_invariance(before_df, df, allow_drops=False)

@@ -528,7 +528,17 @@ You MUST return the output as a valid JSON object matching this exact schema:
         if not harmonized_results:
             return []
 
-        all_cols = list(harmonized_results[0].keys())
+        from services.dataset_store import deduplicate_column_names
+        raw_cols = []
+        seen_raw = set()
+        for r in harmonized_results[:500]:
+            if isinstance(r, dict):
+                for k in r.keys():
+                    ks = str(k)
+                    if not ks.startswith("_") and ks not in seen_raw:
+                        seen_raw.add(ks)
+                        raw_cols.append(ks)
+        all_cols, _ = deduplicate_column_names(raw_cols)
         obj_name = "Customer" if str(target_object).upper() in ["CUSTOMER", "CUSTOMER MASTER (XD01)"] else (
             "Vendor" if str(target_object).upper() in ["VENDOR", "VENDOR MASTER (XK01)"] else "Material"
         )

@@ -43,9 +43,9 @@ function buildHarmonizeRuleGroups(fixLog: string[]): RuleImpactGroup[] {
     const ruleName = rawTag.replace(/::Detail$/i, '');
     if (!ruleName || IGNORED_TAGS.has(ruleName)) continue;
 
-    // Parse cell-level detail entries: Row X [PK=...] (Field): 'old' → 'new'
+    // Parse cell-level detail entries: [PK=...] (Field): 'old' → 'new' (or legacy Row X [PK=...] ...)
     const rowMatch = rest.match(/\bRow\s+(\d+)/i);
-    const pkMatches = Array.from(rest.matchAll(/\[([^\]=]+=[^\]]+)\]/g)).map((m) => m[1]);
+    const pkMatches = Array.from(rest.matchAll(/\[([^\]=:]+(?:=|:)\s*[^\]]+)\]/g)).map((m) => m[1].trim());
     const pkValue = pkMatches.length > 0 ? pkMatches.join(' · ') : undefined;
     const fieldMatch = rest.match(/\((?:['"]?)([A-Za-z0-9_.]+)(?:['"]?)\):/);
     const afterColon = fieldMatch
@@ -53,22 +53,20 @@ function buildHarmonizeRuleGroups(fixLog: string[]): RuleImpactGroup[] {
       : rest;
 
     const arrow = afterColon.includes('→') ? '→' : afterColon.includes('->') ? '->' : '';
-    if (arrow && (rowMatch || fieldMatch)) {
+    if (arrow && (pkMatches.length > 0 || rowMatch || fieldMatch)) {
       const parts = afterColon.split(arrow);
       const oldVal = (parts[0] || '').trim().replace(/^['"]|['"]$/g, '');
       const newVal = (parts.slice(1).join(arrow) || '').trim().replace(/^['"]|['"]$/g, '');
       const field = fieldMatch ? fieldMatch[1] : 'Value';
-      const rowNum = rowMatch ? Number(rowMatch[1]) : '—';
       const acc = getAcc(ruleName);
       acc.changes.push({
-        row: rowNum,
         pk: pkValue,
         field,
         oldValue: oldVal,
         newValue: newVal,
         phase: 'Harmonization',
       });
-      if (rowMatch) acc.rows.add(rowMatch[1]);
+      acc.rows.add(pkValue || (rowMatch ? rowMatch[1] : String(acc.changes.length)));
       if (field) acc.fields.add(field);
       continue;
     }
@@ -82,7 +80,7 @@ function buildHarmonizeRuleGroups(fixLog: string[]): RuleImpactGroup[] {
         const acc = getAcc(ruleName);
         acc.summaryCount += cnt;
         acc.summaryDetails.push({
-          row: 'Batch',
+          pk: 'Batch',
           field: ruleName,
           oldValue: `${cnt} record(s)`,
           newValue: 'Processed by rule',
@@ -117,7 +115,7 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { useMigration } from '@/store/migration-store';
-import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData } from '@/components/shared/TableFilterToolbar';
+import { TableFilterToolbar, filterRowsByKey, detectKeyColumns, getTableDisplayData, dedupeTableColumns } from '@/components/shared/TableFilterToolbar';
 import type { TableInfo } from '@/components/shared/TableFilterToolbar';
 import { TablePaginationFooter } from '@/components/shared/TablePaginationFooter';
 
@@ -546,12 +544,12 @@ function groupFixLogEntries(fixLog: string[]): LogGroup[] {
     const tag = matchRule[1];
     const content = matchRule[2];
 
-    // 3. Check if line starts with "Row X ..." (individual row log without explicit summary header)
-    if (content.startsWith('Row ')) {
+    // 3. Check if line is a record-level detail log (starts with [KEY=...] or legacy "Row X ...")
+    if (/^(\[[^\]]+\]|Row\s+\d+)/i.test(content)) {
       if (!tagSummaryMap[tag]) {
         const grp: LogGroup = {
           id: `grp_tag_${tag}`,
-          summary: `[${tag}] Transformations applied across rows`,
+          summary: `[${tag}] Transformations applied across records`,
           ruleTag: tag,
           details: [content],
         };
@@ -560,7 +558,7 @@ function groupFixLogEntries(fixLog: string[]): LogGroup[] {
         lastGroup = grp;
       } else {
         tagSummaryMap[tag].details.push(content);
-        tagSummaryMap[tag].summary = `[${tag}] ${tagSummaryMap[tag].details.length} values transformed across rows`;
+        tagSummaryMap[tag].summary = `[${tag}] ${tagSummaryMap[tag].details.length} values transformed across records`;
       }
       return;
     }
@@ -723,9 +721,9 @@ export function Step4Harmonize() {
 
   // Primary Extracted Data info from Step 3 / DB
   const primaryColumns = useMemo(() => {
-    if (state.headers?.length) return state.headers;
-    if (state.extracted?.length) return Object.keys(state.extracted[0]);
-    if (state.rawData?.length) return Object.keys(state.rawData[0]);
+    if (state.headers?.length) return dedupeTableColumns(state.headers);
+    if (state.extracted?.length) return dedupeTableColumns(Object.keys(state.extracted[0]));
+    if (state.rawData?.length) return dedupeTableColumns(Object.keys(state.rawData[0]));
     return [];
   }, [state.headers, state.extracted, state.rawData]);
 
@@ -1671,8 +1669,8 @@ export function Step4Harmonize() {
 
       yPos += 6;
 
-      // Section 4: Detailed Transformation Log (Row Level Audit)
-      const detailLogs = fixLog.filter(l => l.includes('::Detail]') || (l.startsWith('[') && l.includes('Row ') && l.includes('→')));
+      // Section 4: Detailed Transformation Log (Key-Level Audit)
+      const detailLogs = fixLog.filter(l => l.includes('::Detail]') || (l.startsWith('[') && (l.includes('→') || l.includes('->'))));
       if (detailLogs.length > 0) {
         doc.addPage();
         yPos = 20;
@@ -1680,7 +1678,7 @@ export function Step4Harmonize() {
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(11);
         doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-        doc.text('4. Detailed Harmonization Audit & Transformation Registry (Row-Level Audit)', 14, yPos);
+        doc.text('4. Detailed Harmonization Audit & Transformation Registry (Record-Level Audit)', 14, yPos);
         yPos += 6;
 
         // Detail Table Header
@@ -1689,7 +1687,7 @@ export function Step4Harmonize() {
         doc.setFontSize(8);
         doc.setTextColor(71, 85, 105);
         doc.text('Rule Tag', 18, yPos + 4.5);
-        doc.text('Row & Key Info', 55, yPos + 4.5);
+        doc.text('Primary Key & Field', 55, yPos + 4.5);
         doc.text('Original Value', 105, yPos + 4.5);
         doc.text('Harmonized Target Value', 150, yPos + 4.5);
         yPos += 6.5;
@@ -1706,21 +1704,25 @@ export function Step4Harmonize() {
           const rawTag = tagMatch ? tagMatch[1].replace('::Detail', '') : 'Rule';
           const content = tagMatch ? tagMatch[2] : entry;
 
-          const arrowParts = content.split('→');
+          const arrowSym = content.includes('→') ? '→' : '->';
+          const arrowParts = content.split(arrowSym);
           const leftPart = arrowParts[0] || '';
           const rightPart = arrowParts[1] || '';
 
-          const rowKeyMatch = leftPart.match(/(Row\s*\d+(\s*\[[^\]]+\])?\s*(\([^\)]+\))?):?\s*['"]?(.*)/);
-          const rowKeyText = rowKeyMatch ? rowKeyMatch[1] : leftPart.substring(0, 25);
-          const oldVal = rowKeyMatch ? (rowKeyMatch[4] || '').replace(/['"]$/, '').trim() : '';
-          const newVal = rightPart.replace(/^['"]|['"]$/g, '').trim();
+          const pkMatches = Array.from(leftPart.matchAll(/\[([^\]]+)\]/g)).map((m) => m[1]);
+          const fldMatch = leftPart.match(/\(([^)]+)\):/);
+          const keyFieldText = [pkMatches.join(' '), fldMatch ? `(${fldMatch[1]})` : ''].filter(Boolean).join(' ')
+            || leftPart.replace(/\bRow\s*\d+\s*/i, '').substring(0, 26);
+          const colonIdx = leftPart.lastIndexOf(':');
+          const oldVal = (colonIdx !== -1 ? leftPart.slice(colonIdx + 1) : '').replace(/^['"\s]+|['"\s]+$/g, '');
+          const newVal = rightPart.trim().replace(/^['"]|['"]$/g, '');
 
           doc.setFontSize(7.5);
           doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
           doc.text(rawTag.substring(0, 18), 18, yPos + 4);
 
           doc.setTextColor(darkText[0], darkText[1], darkText[2]);
-          doc.text(rowKeyText.substring(0, 26), 55, yPos + 4);
+          doc.text(keyFieldText.substring(0, 26) || '—', 55, yPos + 4);
 
           doc.setTextColor(dangerColor[0], dangerColor[1], dangerColor[2]);
           doc.text(oldVal.substring(0, 22) || '—', 105, yPos + 4);
@@ -1771,13 +1773,12 @@ export function Step4Harmonize() {
       const outputRowCount = stats.total_output || (result?.final_table || []).length || inputRowCount;
 
       const lines: string[] = [
-        `Index,Category,Rule_Tag,Row_Number,PK_Identifier,Field_Name,Original_Value,Harmonized_Value,Status,Details`
+        `Index,Category,Rule_Tag,Primary_Key,Field_Name,Original_Value,Harmonized_Value,Status,Details`
       ];
 
       fixLog.forEach((line, index) => {
         let category = 'Pipeline Step';
         let ruleTag = '';
-        let rowNum = '';
         let pkInfo = '';
         let fieldName = '';
         let origVal = '';
@@ -1812,19 +1813,13 @@ export function Step4Harmonize() {
           category = 'Transformation';
         }
 
-        // 2. Extract Row Number
-        const rowMatch = details.match(/\bRow\s+(\d+)\b/i);
-        if (rowMatch) {
-          rowNum = rowMatch[1];
+        // 2. Extract Primary Key Info (e.g. [KUNNR=0000001001] or [PK: 123])
+        const pkMatches = Array.from(details.matchAll(/\[([A-Za-z0-9_]+(?:=|:)\s*[^\]]+)\]/g)).map((m) => m[1].trim());
+        if (pkMatches.length > 0) {
+          pkInfo = pkMatches.join(' | ');
         }
 
-        // 3. Extract Primary Key Info (e.g. [KUNNR=0000001001] or [PK=123])
-        const pkMatch = details.match(/\[([A-Za-z0-9_]+=[^\]]+)\]/);
-        if (pkMatch) {
-          pkInfo = pkMatch[1];
-        }
-
-        // 4. Extract Field Name in parentheses (e.g. (LAND1): or (STRAS): or ('STRAS'))
+        // 3. Extract Field Name in parentheses (e.g. (LAND1): or (STRAS): or ('STRAS'))
         const fieldMatch = details.match(/\((?:['"]?)([A-Za-z0-9_.]+)(?:['"]?)\):/);
         if (fieldMatch) {
           fieldName = fieldMatch[1];
@@ -1836,7 +1831,7 @@ export function Step4Harmonize() {
           }
         }
 
-        // 5. Extract Transformation Values across Arrow (→ or ->)
+        // 4. Extract Transformation Values across Arrow (→ or ->)
         if (details.includes('→') || details.includes('->')) {
           const arrowSymbol = details.includes('→') ? '→' : '->';
           const arrowParts = details.split(arrowSymbol);
@@ -1858,10 +1853,10 @@ export function Step4Harmonize() {
         const safeNew = /^0\d+$/.test(harmonizedVal) && harmonizedVal.length > 1 ? `="${harmonizedVal}"` : `"${harmonizedVal.replace(/"/g, '""')}"`;
         const safeCategory = category.replace(/"/g, '""');
         const safeTag = ruleTag.replace(/"/g, '""');
-        const safePk = pkInfo.replace(/"/g, '""');
+        const safePk = (pkInfo || 'N/A').replace(/"/g, '""');
         const safeField = (fieldName || 'N/A').replace(/"/g, '""');
 
-        lines.push(`${index + 1},"${safeCategory}","${safeTag}",${rowNum || 'N/A'},"${safePk}","${safeField}",${safeOld},${safeNew},"${status}","${safeDetail}"`);
+        lines.push(`${index + 1},"${safeCategory}","${safeTag}","${safePk}","${safeField}",${safeOld},${safeNew},"${status}","${safeDetail}"`);
       });
 
       const csvContent = lines.join('\n');

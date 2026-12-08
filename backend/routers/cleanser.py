@@ -11,6 +11,7 @@ from agents.cleanser_agent import run_cleanser
 from services.supabase_client import supabase_service
 from services.dataset_store import (
     cache_stage_dataset,
+    extract_row_primary_key,
     load_stage_dataset,
     paginate_rows,
     parse_csv_param,
@@ -56,7 +57,7 @@ def _normalize_validation_issues(raw_payload) -> list[dict]:
         if ("errs" in item or "warns" in item) and not (item.get("rule_code") or item.get("rule")):
             idx_val = item.get("idx")
             row_num = item.get("row_number") or item.get("row") or ((int(idx_val) + 1) if idx_val is not None else 1)
-            pk_val = item.get("primary_key") or item.get("primary_key_value") or f"Row #{row_num}"
+            pk_val = item.get("primary_key") or item.get("primary_key_value") or ""
             for iss in (item.get("errs") or []) + (item.get("warns") or []):
                 if not isinstance(iss, dict):
                     continue
@@ -74,17 +75,32 @@ def _normalize_validation_issues(raw_payload) -> list[dict]:
     return normalized
 
 
-def _extract_row_pk(row_dict: dict) -> str:
-    if not isinstance(row_dict, dict):
-        return ""
-    for k in ("KUNNR", "LIFNR", "MATNR", "CUSTOMER_ID", "VENDOR_ID", "MATERIAL_ID"):
-        val = row_dict.get(k) or row_dict.get(k.lower())
-        if val is not None and str(val).strip():
-            return str(val).strip()
-    return ""
+def _extract_row_pk(row_dict: dict, target_object: str = "") -> tuple[str, str]:
+    return extract_row_primary_key(row_dict, target_object)
 
 
-def _enrich_warnings_with_row_context(warnings: list, cleaned_data: list[dict]) -> list:
+def _enrich_summary_keys(summary: dict, cleaned_data: list[dict], target_object: str = "") -> dict:
+    if not isinstance(summary, dict) or not cleaned_data:
+        return summary
+    for bucket_key in ("dynamic_fixes", "validation_fixes", "cleanser_fixes", "manual_fixes"):
+        bucket = summary.get(bucket_key)
+        items = bucket.get("items") if isinstance(bucket, dict) else None
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            row_num = item.get("row")
+            if isinstance(row_num, int) and 1 <= row_num <= len(cleaned_data) and not item.get("primary_key"):
+                pk_f, pk_v = _extract_row_pk(cleaned_data[row_num - 1], target_object)
+                if pk_v:
+                    item["primary_key"] = pk_v
+                if pk_f:
+                    item["pk_field"] = pk_f
+    return summary
+
+
+def _enrich_warnings_with_row_context(warnings: list, cleaned_data: list[dict], target_object: str = "") -> list:
     if not isinstance(warnings, list) or not cleaned_data:
         return warnings
     enriched = []
@@ -103,9 +119,11 @@ def _enrich_warnings_with_row_context(warnings: list, cleaned_data: list[dict]) 
                 elif field_name:
                     match_k = next((k for k in row_obj.keys() if str(k).lower() == field_name.lower()), None)
                     w_copy["current_value"] = str(row_obj.get(match_k) or "") if match_k else ""
-                pk_val = _extract_row_pk(row_obj)
+                pk_f, pk_val = _extract_row_pk(row_obj, target_object)
                 if pk_val:
                     w_copy["primary_key"] = pk_val
+                if pk_f:
+                    w_copy["pk_field"] = pk_f
         enriched.append(w_copy)
     return enriched
 
@@ -228,8 +246,12 @@ async def cleanser_flow(req: FlowRequest):
                 excluded_validation_rules=req.excluded_validation_rules,
             )
             cleaned_data = parse_cleaned_csv(output_csv_path)
-            if isinstance(summary, dict) and isinstance(summary.get("warnings"), list):
-                summary["warnings"] = _enrich_warnings_with_row_context(summary["warnings"], cleaned_data)
+            if isinstance(summary, dict):
+                summary = _enrich_summary_keys(summary, cleaned_data, req.target_object)
+                if isinstance(summary.get("warnings"), list):
+                    summary["warnings"] = _enrich_warnings_with_row_context(
+                        summary["warnings"], cleaned_data, req.target_object
+                    )
         except Exception as exc:
             traceback.print_exc()
             raise HTTPException(status_code=500, detail=f"Cleanser failed: {exc}") from exc
@@ -288,6 +310,10 @@ async def cleanser_upload_csv(
                 output_csv_path=output_csv_path,
             )
             cleaned_data = parse_cleaned_csv(output_csv_path)
+            if isinstance(summary, dict):
+                summary = _enrich_summary_keys(summary, cleaned_data)
+                if isinstance(summary.get("warnings"), list):
+                    summary["warnings"] = _enrich_warnings_with_row_context(summary["warnings"], cleaned_data)
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Cleanser failed: {exc}") from exc
 
@@ -342,9 +368,12 @@ def apply_manual_fixes_server(req: ApplyManualFixesRequest):
             old_val = row_copy.get(fix.field, "")
             row_copy[fix.field] = fix.value
             cleaned_data[row_idx] = row_copy
+            pk_f, pk_v = _extract_row_pk(row_copy, req.target_object)
             manual_items.append({
                 "rule_code": "MANUAL_OVERRIDE",
                 "row": fix.row,
+                "primary_key": pk_v,
+                "pk_field": pk_f,
                 "field": fix.field,
                 "old": str(old_val),
                 "new": str(fix.value),
@@ -357,7 +386,7 @@ def apply_manual_fixes_server(req: ApplyManualFixesRequest):
             w for w in summary["warnings"]
             if not (isinstance(w, dict) and (w.get("row"), w.get("field"), w.get("rule_code")) in applied_keys)
         ]
-        summary["warnings"] = _enrich_warnings_with_row_context(summary["warnings"], cleaned_data)
+        summary["warnings"] = _enrich_warnings_with_row_context(summary["warnings"], cleaned_data, req.target_object)
 
     meta["summary"] = summary
     cache_stage_dataset(

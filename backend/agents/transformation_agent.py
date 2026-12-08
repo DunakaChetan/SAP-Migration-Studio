@@ -3,6 +3,7 @@ import re
 import pandas as pd
 import numpy as np
 
+from services.dataset_store import extract_row_primary_key
 from services.dynamic_guardrails import (
     validate_transformation_script_ast,
     SAFE_DYNAMIC_BUILTINS,
@@ -122,6 +123,7 @@ class TransformationAgent:
         transformed_rows = [dict(row) for row in cleansed_rows]
 
         for row_idx, row in enumerate(transformed_rows):
+            pk_f, pk_v = extract_row_primary_key(row)
             row_modified = False
             for r_entry in rule_entries:
                 src_val = r_entry["src_data"]
@@ -142,6 +144,8 @@ class TransformationAgent:
                         audit_log.append({
                             "id": str(uuid.uuid4()),
                             "row": row_idx + 1,
+                            "primary_key": pk_v,
+                            "pk_field": pk_f,
                             "phase": "Transform Mapping",
                             "rule_code": "FIND_REPLACE",
                             "field": col,
@@ -337,6 +341,9 @@ class TransformationAgent:
             
             orig_row = original_df.iloc[row_idx]
             new_row = transformed_df.iloc[row_idx]
+            pk_f, pk_v = extract_row_primary_key(new_row.to_dict())
+            if not pk_v:
+                pk_f, pk_v = extract_row_primary_key(orig_row.to_dict())
             
             for col in original_df.columns:
                 if col in transformed_df.columns:
@@ -352,6 +359,8 @@ class TransformationAgent:
                             audit_log.append({
                                 "id": str(uuid.uuid4()),
                                 "row": row_idx + 1,
+                                "primary_key": pk_v,
+                                "pk_field": pk_f,
                                 "phase": "AI Python Transform",
                                 "rule_code": "MASTER_DATA_PRESERVED",
                                 "field": col,
@@ -364,6 +373,8 @@ class TransformationAgent:
                         audit_log.append({
                             "id": str(uuid.uuid4()),
                             "row": row_idx + 1,
+                            "primary_key": pk_v,
+                            "pk_field": pk_f,
                             "phase": "AI Python Transform",
                             "rule_code": "DYNAMIC_SCRIPT",
                             "field": col,
@@ -464,6 +475,7 @@ class TransformationAgent:
 
                 if target_idx is not None and 0 <= target_idx < len(current_rows):
                     row = current_rows[target_idx]
+                    pk_f, pk_v = extract_row_primary_key(row)
                     replacement = str(new_val)
                     row_changed = False
                     for col in matching_keys:
@@ -476,6 +488,8 @@ class TransformationAgent:
                             combined_audit_log.append({
                                 "id": str(uuid.uuid4()),
                                 "row": target_idx + 1,
+                                "primary_key": pk_v,
+                                "pk_field": pk_f,
                                 "phase": "Dynamic Field Edit",
                                 "rule_code": "DYNAMIC_ROW_EDIT",
                                 "field": col,
@@ -496,6 +510,7 @@ class TransformationAgent:
                     for idx, row in enumerate(current_rows):
                         curr_cell_val = str(row.get(col, "")).strip() if row.get(col) is not None else ""
                         if curr_cell_val != replacement:
+                            pk_f, pk_v = extract_row_primary_key(row)
                             row[col] = replacement
                             row[field] = replacement
                             for mk in matching_keys:
@@ -505,6 +520,8 @@ class TransformationAgent:
                             combined_audit_log.append({
                                 "id": str(uuid.uuid4()),
                                 "row": idx + 1,
+                                "primary_key": pk_v,
+                                "pk_field": pk_f,
                                 "phase": "Dynamic Column Override",
                                 "rule_code": "DYNAMIC_COLUMN_OVERRIDE",
                                 "field": col,
@@ -542,6 +559,7 @@ class TransformationAgent:
                                 transformed_val = str(new_val)
 
                         if curr_cell_val != transformed_val:
+                            pk_f, pk_v = extract_row_primary_key(row)
                             row[col] = transformed_val
                             row[field] = transformed_val
                             for mk in matching_keys:
@@ -551,6 +569,8 @@ class TransformationAgent:
                             combined_audit_log.append({
                                 "id": str(uuid.uuid4()),
                                 "row": idx + 1,
+                                "primary_key": pk_v,
+                                "pk_field": pk_f,
                                 "phase": "Dynamic Preset Rule",
                                 "rule_code": f"DYNAMIC_{operation.upper()}",
                                 "field": col,
@@ -577,6 +597,7 @@ class TransformationAgent:
                         is_match = (curr_cell_val.lower() == old_str.lower())
 
                     if is_match and curr_cell_val != replacement:
+                        pk_f, pk_v = extract_row_primary_key(row)
                         row[col] = replacement
                         row_changed = True
                         modified_rows_set.add(idx)
@@ -584,6 +605,8 @@ class TransformationAgent:
                         combined_audit_log.append({
                             "id": str(uuid.uuid4()),
                             "row": idx + 1,
+                            "primary_key": pk_v,
+                            "pk_field": pk_f,
                             "phase": "Dynamic Value Replacement" if r.get("source") == "dynamic" else "Transform Mapping",
                             "rule_code": "DYNAMIC_VALUE_REPLACE" if r.get("source") == "dynamic" else "FIND_REPLACE",
                             "field": col,
