@@ -10,11 +10,11 @@ import { expCSV, dl } from '@/lib/utils';
 import { downloadServerCsv, useServerPaginatedRows } from '@/utils/serverRows';
 import {
   Card, CardHeader, CardBody, Button, Badge, DataTable,
-  PageLayout, PageGrid, GridCol, PageHeader, Divider, Select, ConfirmModal, TargetObjectImportModal
+  PageLayout, PageGrid, GridCol, PageHeader, Select, ConfirmModal, TargetObjectImportModal
 } from '@/components/shared';
 import {
   Zap, ArrowRight, Database, LayoutTemplate, FileSpreadsheet, Layers, Cloud, HardDrive,
-  Package, Cable, Download, Plus, Edit3, Save, Trash2, X, FolderGit2,
+  Package, Cable, Download, Plus, Save, Trash2, X, FolderGit2,
   CheckCircle2, RotateCw, Lock, AlertCircle, Eye, Check, GitMerge, FileText
 } from 'lucide-react';
 import { saveStagedFilesToDB, loadStagedFilesFromDB, removeStagedFileFromDB, clearAllStagedFilesFromDB } from '@/lib/file-storage';
@@ -37,6 +37,126 @@ const SOURCES_CATALOG = [
   { key: 'LEGACY', icon: <HardDrive className="w-4 h-4 text-slate-500" />, name: 'Legacy / Custom DB', sub: 'RDBMS SQL tables' },
 ];
 
+interface ProjectFormModalProps {
+  isOpen: boolean;
+  title: string;
+  subtitle: string;
+  namePlaceholder: string;
+  submitLabel: string;
+  submittingLabel: string;
+  submitIcon: React.ReactNode;
+  name: string;
+  description: string;
+  onNameChange: (val: string) => void;
+  onDescriptionChange: (val: string) => void;
+  isSubmitting: boolean;
+  onSubmit: () => void;
+  onClose: () => void;
+}
+
+function ProjectFormModal({
+  isOpen,
+  title,
+  subtitle,
+  namePlaceholder,
+  submitLabel,
+  submittingLabel,
+  submitIcon,
+  name,
+  description,
+  onNameChange,
+  onDescriptionChange,
+  isSubmitting,
+  onSubmit,
+  onClose,
+}: ProjectFormModalProps) {
+  if (!isOpen) return null;
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && name.trim() && !isSubmitting) {
+      onSubmit();
+    } else if (e.key === 'Escape' && !isSubmitting) {
+      onClose();
+    }
+  };
+  return (
+    <div
+      className="fixed inset-0 z-[1000] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
+      onClick={() => !isSubmitting && onClose()}
+    >
+      <div
+        className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded-2xl w-full max-w-md shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border)] bg-[var(--bg-secondary)]/60">
+          <div className="flex items-center gap-2.5">
+            <div className="p-2 rounded-xl bg-primary-500/10 text-primary-500 border border-primary-500/20">
+              <FolderGit2 className="w-4 h-4" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-[var(--text-primary)]">{title}</h3>
+              <p className="text-[11px] text-[var(--text-tertiary)]">{subtitle}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isSubmitting}
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-[var(--text-tertiary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3.5">
+          <div>
+            <label className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-tertiary)] block mb-1.5">
+              Project Name
+            </label>
+            <input
+              type="text"
+              autoFocus
+              placeholder={namePlaceholder}
+              value={name}
+              onChange={(e) => onNameChange(e.target.value)}
+              onKeyDown={handleKeyDown}
+              className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-primary-500 transition-colors"
+            />
+          </div>
+
+          <div>
+            <label className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-tertiary)] block mb-1.5">
+              Description (Optional)
+            </label>
+            <input
+              type="text"
+              placeholder="Description (Optional)"
+              value={description}
+              onChange={(e) => onDescriptionChange(e.target.value)}
+              onKeyDown={handleKeyDown}
+              className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-primary-500 transition-colors"
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-[var(--border)] bg-[var(--bg-secondary)]/40">
+          <Button variant="secondary" size="sm" onClick={onClose} disabled={isSubmitting}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            icon={submitIcon}
+            onClick={onSubmit}
+            disabled={isSubmitting || !name.trim()}
+          >
+            {isSubmitting ? submittingLabel : submitLabel}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function Step1SourceData() {
   const { state, dispatch } = useMigration();
   const navigate = useNavigate();
@@ -47,15 +167,17 @@ export function Step1SourceData() {
 
   // Project Management State
   const [projects, setProjects] = useState<any[]>([]);
+  const [showCreateProjectModal, setShowCreateProjectModal] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
   const [newProjectDesc, setNewProjectDesc] = useState('');
   const [isCreating, setIsCreating] = useState(false);
-  const [isEditing, setIsEditing] = useState(false);
+  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [editProjectName, setEditProjectName] = useState('');
   const [editProjectDesc, setEditProjectDesc] = useState('');
+  const [isUpdatingProject, setIsUpdatingProject] = useState(false);
   const [isLoadingProjects, setIsLoadingProjects] = useState(false);
   const [backendError, setBackendError] = useState<string | null>(null);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
 
   // Dynamic Target Objects State
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
@@ -207,6 +329,7 @@ export function Step1SourceData() {
         });
         setNewProjectName('');
         setNewProjectDesc('');
+        setShowCreateProjectModal(false);
         toast(`Project "${newProj.name}" created and selected!`, 'ok');
       } else {
         const err = await res.json();
@@ -220,9 +343,11 @@ export function Step1SourceData() {
   };
 
   const handleUpdateProject = async () => {
-    if (!state.projectId || !editProjectName.trim()) return;
+    const targetId = editingProjectId || state.projectId;
+    if (!targetId || !editProjectName.trim()) return;
+    setIsUpdatingProject(true);
     try {
-      const res = await fetch(`${getBackendUrl()}/api/sap/projects/${state.projectId}`, {
+      const res = await fetch(`${getBackendUrl()}/api/sap/projects/${targetId}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: editProjectName.trim(), description: editProjectDesc.trim() })
@@ -230,36 +355,43 @@ export function Step1SourceData() {
       if (res.ok) {
         const updated = await res.json();
         setProjects(projects.map(p => p.id === updated.id ? updated : p));
-        dispatch({ type: 'SET_FIELD', field: 'projectName', value: updated.name });
+        if (state.projectId === updated.id) {
+          dispatch({ type: 'SET_FIELD', field: 'projectName', value: updated.name });
+        }
         toast('Project updated successfully', 'ok');
-        setIsEditing(false);
+        setEditingProjectId(null);
       } else {
         const err = await res.json();
         toast(err.detail || 'Failed to update project', 'err');
       }
     } catch (err) {
       toast('Failed to update project', 'err');
+    } finally {
+      setIsUpdatingProject(false);
     }
   };
 
   const handleDeleteProject = async () => {
-    if (!state.projectId) return;
+    const targetId = deletingProjectId || state.projectId;
+    if (!targetId) return;
     try {
-      const res = await fetch(`${getBackendUrl()}/api/sap/projects/${state.projectId}`, { method: 'DELETE' });
+      const res = await fetch(`${getBackendUrl()}/api/sap/projects/${targetId}`, { method: 'DELETE' });
       if (res.ok) {
-        setProjects(projects.filter(p => p.id !== state.projectId));
-        dispatch({ type: 'BATCH_UPDATE', updates: { projectId: null, projectName: null } });
+        setProjects(projects.filter(p => p.id !== targetId));
+        if (state.projectId === targetId) {
+          dispatch({ type: 'BATCH_UPDATE', updates: { projectId: null, projectName: null } });
+        }
         toast('Project deleted successfully', 'ok');
-        setIsEditing(false);
-        setShowDeleteConfirm(false);
+        if (editingProjectId === targetId) setEditingProjectId(null);
+        setDeletingProjectId(null);
       } else {
         const err = await res.json();
         toast(err.detail || 'Failed to delete project', 'err');
-        setShowDeleteConfirm(false);
+        setDeletingProjectId(null);
       }
     } catch (err) {
       toast('Failed to delete project', 'err');
-      setShowDeleteConfirm(false);
+      setDeletingProjectId(null);
     }
   };
 
@@ -1124,123 +1256,49 @@ export function Step1SourceData() {
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-2 w-full min-w-0">
-                    <div className="flex-1 min-w-0">
-                      <Select
-                        value={state.projectId || ''}
-                        onChange={(val) => {
-                          const p = projects.find(proj => proj.id === val);
-                          dispatch({ type: 'BATCH_UPDATE', updates: { projectId: val, projectName: p ? p.name : null } });
-                          setIsEditing(false);
-                        }}
-                        options={
-                          isLoadingProjects
-                            ? [{ value: '', label: 'Loading projects...' }]
-                            : projects.length === 0
-                            ? [{ value: '', label: backendError ? 'Backend unavailable — click Refresh' : 'No projects found (Create one below)' }]
-                            : [
-                                { value: '', label: '— Select a project —' },
-                                ...projects.map(p => ({ value: p.id, label: p.name }))
-                              ]
-                        }
-                      />
-                    </div>
-                    {state.projectId && !isEditing && (
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const cur = projects.find(p => p.id === state.projectId);
-                            setEditProjectName(cur?.name || '');
-                            setEditProjectDesc(cur?.description || '');
-                            setIsEditing(true);
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border)] hover:bg-gray-100 dark:hover:bg-gray-800 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors flex items-center gap-1 cursor-pointer shrink-0"
-                          title="Edit Project"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>Edit</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowDeleteConfirm(true)}
-                          className="px-2.5 py-1.5 rounded-lg bg-red-500/10 border border-red-500/20 hover:bg-red-500/20 text-[11px] font-medium text-red-600 dark:text-red-400 transition-colors flex items-center gap-1 cursor-pointer shrink-0"
-                          title="Delete Project"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Delete</span>
-                        </button>
-                      </div>
-                    )}
+                  <div className="w-full min-w-0">
+                    <Select
+                      value={state.projectId || ''}
+                      onChange={(val) => {
+                        const p = projects.find(proj => proj.id === val);
+                        dispatch({ type: 'BATCH_UPDATE', updates: { projectId: val, projectName: p ? p.name : null } });
+                      }}
+                      options={
+                        isLoadingProjects
+                          ? [{ value: '', label: 'Loading projects...' }]
+                          : projects.length === 0
+                          ? [{ value: '', label: backendError ? 'Backend unavailable — click Refresh' : 'No projects found — click Create Project' }]
+                          : [
+                              { value: '', label: '— Select a project —' },
+                              ...projects.map(p => ({ value: p.id, label: p.name }))
+                            ]
+                      }
+                      onEditOption={(projId) => {
+                        const target = projects.find(p => p.id === projId);
+                        if (!target) return;
+                        setEditProjectName(target.name || '');
+                        setEditProjectDesc(target.description || '');
+                        setEditingProjectId(target.id);
+                      }}
+                      onDeleteOption={(projId) => {
+                        setDeletingProjectId(projId);
+                      }}
+                    />
                   </div>
                 </div>
 
-                {state.projectId && (
-                  <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-between gap-2 text-[12px] text-emerald-600 dark:text-emerald-400">
-                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                      <Check className="w-3.5 h-3.5 shrink-0" />
-                      <span className="font-semibold shrink-0">Project Active:</span>
-                      <span className="font-mono font-bold truncate" title={state.projectName || state.projectId}>
-                        {state.projectName || state.projectId}
-                      </span>
-                    </div>
-                  </div>
-                )}
-
-                {isEditing && state.projectId && (
-                  <div className="space-y-2.5 p-3 rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)]/50">
-                    <label className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-tertiary)] block">Edit Project</label>
-                    <input
-                      type="text"
-                      placeholder="Project Name"
-                      value={editProjectName}
-                      onChange={e => setEditProjectName(e.target.value)}
-                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-primary-500 transition-colors"
-                    />
-                    <input
-                      type="text"
-                      placeholder="Description"
-                      value={editProjectDesc}
-                      onChange={e => setEditProjectDesc(e.target.value)}
-                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-primary-500 transition-colors"
-                    />
-                    <div className="flex gap-2 mt-2">
-                      <Button variant="secondary" className="flex-1 justify-center" onClick={() => setIsEditing(false)}>Cancel</Button>
-                      <Button variant="primary" icon={<Save className="w-3.5 h-3.5" />} className="flex-1 justify-center" onClick={handleUpdateProject} disabled={!editProjectName.trim()}>Save Changes</Button>
-                    </div>
-                  </div>
-                )}
-
-                <Divider />
-
-                {!isEditing && (
-                  <div className="space-y-2.5">
-                    <label className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-tertiary)] block">Create New Project</label>
-                    <input
-                      type="text"
-                      placeholder="Project Name (e.g. S4HANA Regional Rollout)"
-                      value={newProjectName}
-                      onChange={e => setNewProjectName(e.target.value)}
-                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-primary-500 transition-colors"
-                    />
-                    <input
-                      type="text"
-                      placeholder="Description (Optional)"
-                      value={newProjectDesc}
-                      onChange={e => setNewProjectDesc(e.target.value)}
-                      className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-primary-500 transition-colors"
-                    />
-                    <Button
-                      variant="secondary"
-                      icon={<Plus className="w-3.5 h-3.5" />}
-                      className="w-full justify-center mt-2"
-                      onClick={handleCreateProject}
-                      disabled={isCreating || !newProjectName.trim()}
-                    >
-                      {isCreating ? 'Creating...' : 'Create & Select Project'}
-                    </Button>
-                  </div>
-                )}
+                <Button
+                  variant="secondary"
+                  icon={<Plus className="w-3.5 h-3.5" />}
+                  className="w-full justify-center"
+                  onClick={() => {
+                    setNewProjectName('');
+                    setNewProjectDesc('');
+                    setShowCreateProjectModal(true);
+                  }}
+                >
+                  Create Project
+                </Button>
               </CardBody>
             </Card>
 
@@ -1294,21 +1352,6 @@ export function Step1SourceData() {
                         ]}
                       />
                     </div>
-
-                    {state.obj && OBJS[state.obj] && (
-                      <div className="p-3 rounded-lg border border-[var(--border)] bg-[var(--bg-tertiary)] space-y-2 text-[12px]">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-[var(--text-primary)]">{OBJS[state.obj].label}</span>
-                          <Badge variant="blue">TCode: {OBJS[state.obj].tcode}</Badge>
-                        </div>
-                        <div className="text-[11px] text-[var(--text-secondary)]">
-                          Module: <span className="font-mono font-medium">{OBJS[state.obj].module}</span> | DMC Template: <span className="font-mono font-medium">{OBJS[state.obj].dmc}</span>
-                        </div>
-                        <div className="text-[11px] text-[var(--text-tertiary)]">
-                          SAP Structures: <span className="font-mono font-medium text-emerald-600 dark:text-emerald-400">General, Address, Contact, Org, Financial, Tax</span>
-                        </div>
-                      </div>
-                    )}
 
                     <Button
                       variant="secondary"
@@ -2302,14 +2345,50 @@ export function Step1SourceData() {
         </div>
       )}
 
+      {/* CREATE PROJECT MODAL */}
+      <ProjectFormModal
+        isOpen={showCreateProjectModal}
+        title="Create New Project"
+        subtitle="Set up a new migration workspace"
+        namePlaceholder="Project Name (e.g. S4HANA Regional Rollout)"
+        submitLabel="Create & Select Project"
+        submittingLabel="Creating..."
+        submitIcon={<Plus className="w-3.5 h-3.5" />}
+        name={newProjectName}
+        description={newProjectDesc}
+        onNameChange={setNewProjectName}
+        onDescriptionChange={setNewProjectDesc}
+        isSubmitting={isCreating}
+        onSubmit={handleCreateProject}
+        onClose={() => setShowCreateProjectModal(false)}
+      />
+
+      {/* EDIT PROJECT MODAL */}
+      <ProjectFormModal
+        isOpen={Boolean(editingProjectId)}
+        title="Edit Project"
+        subtitle="Update project workspace details"
+        namePlaceholder="Project Name"
+        submitLabel="Save Changes"
+        submittingLabel="Saving..."
+        submitIcon={<Save className="w-3.5 h-3.5" />}
+        name={editProjectName}
+        description={editProjectDesc}
+        onNameChange={setEditProjectName}
+        onDescriptionChange={setEditProjectDesc}
+        isSubmitting={isUpdatingProject}
+        onSubmit={handleUpdateProject}
+        onClose={() => setEditingProjectId(null)}
+      />
+
       {/* CONFIRM DELETE MODAL */}
       <ConfirmModal
-        isOpen={showDeleteConfirm}
+        isOpen={Boolean(deletingProjectId)}
         title="Delete Project"
-        message="Are you sure you want to delete this project? All associated mappings will be permanently deleted."
+        message={`Are you sure you want to delete project "${projects.find(p => p.id === deletingProjectId)?.name || 'this project'}"? All associated mappings will be permanently deleted.`}
         confirmText="Delete Project"
         onConfirm={handleDeleteProject}
-        onCancel={() => setShowDeleteConfirm(false)}
+        onCancel={() => setDeletingProjectId(null)}
         isDestructive={true}
       />
 

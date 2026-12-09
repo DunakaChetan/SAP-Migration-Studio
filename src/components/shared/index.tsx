@@ -1,7 +1,7 @@
 import React, { type ReactNode, useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from '@/lib/utils';
-import { ChevronDown, Check, Key, Pencil } from 'lucide-react';
+import { ChevronDown, Check, Key, Pencil, Trash2 } from 'lucide-react';
 
 /* ── Card ── */
 interface CardProps {
@@ -465,6 +465,8 @@ export function Select({
   size = 'md',
   searchable = false,
   disabled = false,
+  onEditOption,
+  onDeleteOption,
 }: {
   value: string;
   onChange: (val: string) => void;
@@ -473,6 +475,8 @@ export function Select({
   size?: 'sm' | 'md';
   searchable?: boolean;
   disabled?: boolean;
+  onEditOption?: (val: string) => void;
+  onDeleteOption?: (val: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -536,25 +540,58 @@ export function Select({
                   return o.label.toLowerCase().includes(search.toLowerCase()) || o.value.toLowerCase().includes(search.toLowerCase());
                 })
                 .map((opt) => (
-                  <button
+                  <div
                     key={opt.value}
-                    type="button"
+                    role="option"
+                    aria-selected={value === opt.value}
                     onClick={() => {
                       onChange(opt.value);
                       setOpen(false);
                       setSearch('');
                     }}
                     className={cn(
-                      "w-full flex items-center justify-between text-left transition-colors cursor-pointer",
+                      "w-full flex items-center justify-between text-left transition-colors cursor-pointer group",
                       size === 'sm' ? "px-2.5 py-1.5 text-[10.5px]" : "px-3 py-2 text-[12px]",
                       value === opt.value
                         ? "bg-primary-500/10 text-primary-600 dark:text-primary-400 font-medium"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]"
                     )}
                   >
-                    <span className="truncate">{opt.label}</span>
-                    {value === opt.value && <Check className={size === 'sm' ? "w-3 h-3" : "w-3.5 h-3.5"} />}
-                  </button>
+                    <span className="truncate pr-2">{opt.label}</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {value === opt.value && <Check className={size === 'sm' ? "w-3 h-3" : "w-3.5 h-3.5"} />}
+                      {opt.value && onEditOption && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpen(false);
+                            setSearch('');
+                            onEditOption(opt.value);
+                          }}
+                          title="Edit Project"
+                          className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-primary-600 hover:bg-primary-500/10 transition-colors cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {opt.value && onDeleteOption && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setOpen(false);
+                            setSearch('');
+                            onDeleteOption(opt.value);
+                          }}
+                          title="Delete Project"
+                          className="p-1 rounded-md text-[var(--text-tertiary)] hover:text-red-600 hover:bg-red-500/10 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 ))}
               {options.filter(o => !search ? true : (o.value && (o.label.toLowerCase().includes(search.toLowerCase()) || o.value.toLowerCase().includes(search.toLowerCase())))).length === 0 && (
                 <div className="px-3 py-2 text-center text-[11px] text-[var(--text-tertiary)]">No matching fields found</div>
