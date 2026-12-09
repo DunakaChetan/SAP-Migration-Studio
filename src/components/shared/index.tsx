@@ -464,6 +464,7 @@ export function Select({
   className,
   size = 'md',
   searchable = false,
+  searchPlaceholder = 'Search fields...',
   disabled = false,
   onEditOption,
   onDeleteOption,
@@ -474,6 +475,7 @@ export function Select({
   className?: string;
   size?: 'sm' | 'md';
   searchable?: boolean;
+  searchPlaceholder?: string;
   disabled?: boolean;
   onEditOption?: (val: string) => void;
   onDeleteOption?: (val: string) => void;
@@ -525,7 +527,7 @@ export function Select({
                 <input
                   type="text"
                   autoFocus
-                  placeholder="Search fields..."
+                  placeholder={searchPlaceholder}
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   className="w-full bg-[var(--bg-tertiary)] text-[var(--text-primary)] border border-[var(--border)] rounded-md px-2.5 py-1.5 text-[11.5px] outline-none focus:border-primary-500 transition-colors placeholder:text-[var(--text-tertiary)]"

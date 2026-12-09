@@ -37,6 +37,49 @@ const SOURCES_CATALOG = [
   { key: 'LEGACY', icon: <HardDrive className="w-4 h-4 text-slate-500" />, name: 'Legacy / Custom DB', sub: 'RDBMS SQL tables' },
 ];
 
+// Temporary static SAP target objects displayed in Step 1 dropdown
+const TEMP_STATIC_TARGET_OBJECTS: string[] = [
+  'CO - Profit center',
+  'CO - Costcenter',
+  'Bank Master',
+  'GL Master chart of accounts area',
+  'Activity types',
+  'Statistical key figure',
+  'Allocation Cylces',
+  'Characteristics(M)',
+  'Class',
+  'Purchasing info record',
+  'Source list',
+  'Pricing condition(MM)',
+  'Customer Material(M) - CMIR',
+  'Inspection method',
+  'Selected set',
+  'Selected set code',
+  'Master Inspection Characteristics',
+  'Inspection Plan',
+  'Work Centre',
+  'Material BOM',
+  'Master Recipe',
+  'Routing',
+  'Production version',
+  'Functional location',
+  'Equipment',
+  'Functional location BOM',
+  'Equipment BOM',
+  'Maintenance Stratergies',
+  'Measuring point',
+  'General maintenance task list',
+  'Equipment task list',
+  'Functional Location Task List',
+  'Sales order (only open SO)',
+  'Purchase order',
+  'Accounts receivable open item (new G/L)',
+  'Accounts payable open item (new G/L)',
+  'G/L open item (new G/L)',
+  'Fixed asset (including balance)',
+  'G/L account balance (new G/L)',
+];
+
 interface ProjectFormModalProps {
   isOpen: boolean;
   title: string;
@@ -1339,15 +1382,23 @@ export function Step1SourceData() {
                       <Select
                         value={state.obj || ''}
                         onChange={(val) => pickObj(val)}
+                        searchable
+                        searchPlaceholder="Search target objects..."
                         options={[
                           { value: '', label: isLoadingObjects ? 'Loading target objects...' : '— Select a target object —' },
                           ...(() => {
                             const staticList = Object.entries(OBJS).map(([k, v]) => ({ value: k, label: `${v.label} (${v.module})` }));
-                            const staticKeys = new Set(staticList.map(o => o.value.toUpperCase()));
+                            const seenKeys = new Set(staticList.map(o => o.value.toUpperCase()));
+                            const tempList = TEMP_STATIC_TARGET_OBJECTS
+                              .filter(name => !seenKeys.has(name.toUpperCase()))
+                              .map(name => {
+                                seenKeys.add(name.toUpperCase());
+                                return { value: name, label: name };
+                              });
                             const dynamicList = backendObjects
-                              .filter(bo => !staticKeys.has(bo.name.toUpperCase()))
+                              .filter(bo => !seenKeys.has(bo.name.toUpperCase()))
                               .map(bo => ({ value: bo.name, label: `${bo.name} (Custom Target Object)` }));
-                            return [...staticList, ...dynamicList];
+                            return [...staticList, ...tempList, ...dynamicList];
                           })()
                         ]}
                       />
