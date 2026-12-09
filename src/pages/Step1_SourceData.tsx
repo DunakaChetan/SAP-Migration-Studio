@@ -1390,17 +1390,16 @@ export function Step1SourceData() {
               </p>
             </Card>
           ) : (
-            <div className="space-y-5">
+            <div className="space-y-4">
               {/* CARD 1: SOURCE READINESS DASHBOARD */}
               <Card>
                 <CardHeader
                   icon={<Cable className="w-4 h-4 text-primary-500" />}
-                  title="Source Readiness & Sample Extraction Dashboard"
-                  subtitle="Mandatory: Every selected source must be tested and have 10 sample records extracted before AI Mapping"
+                  title="Source Readiness & Sample Extraction"
                 >
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex items-center gap-2">
                     <Badge variant={allSourcesReady ? "green" : "amber"}>
-                      {readyCount} / {totalCount} Sources Ready
+                      {readyCount} / {totalCount} Ready
                     </Badge>
                     {selectedSources.length > 0 && (
                       <Button
@@ -1415,22 +1414,14 @@ export function Step1SourceData() {
                     )}
                   </div>
                 </CardHeader>
-                <CardBody className="space-y-3">
+                <CardBody className="p-3 space-y-2">
                   {selectedSources.length === 0 ? (
-                    <div className="p-6 rounded-xl border border-dashed border-[var(--border)] text-center bg-[var(--bg-tertiary)]/40">
-                      <div className="w-10 h-10 rounded-xl bg-blue-500/10 text-blue-500 mx-auto flex items-center justify-center mb-2">
-                        <Database className="w-5 h-5" />
-                      </div>
-                      <p className="text-[13px] font-semibold text-[var(--text-primary)]">No Sources Added Yet</p>
-                      <p className="text-[12px] text-[var(--text-secondary)] mb-3">
-                        Choose one or more sources from the catalog below (e.g., Oracle EBS, Infor, Flat Files) to begin.
-                      </p>
-                      <Button variant="secondary" size="sm" icon={<Plus className="w-3.5 h-3.5" />} onClick={loadPresetMultiSource}>
-                        Add Oracle EBS + Infor CloudSuite Pair
-                      </Button>
+                    <div className="px-3.5 py-2.5 rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg-tertiary)]/30 flex items-center gap-2.5 text-[12px] text-[var(--text-secondary)]">
+                      <Database className="w-4 h-4 text-blue-500 shrink-0" />
+                      <span>No migration sources added yet. Select a source from the catalog below to begin.</span>
                     </div>
                   ) : (
-                    <div className="space-y-2.5">
+                    <div className="space-y-1.5">
                       {selectedSources.map((source, idx) => {
                         const isTested = source.connectionTested;
                         const isExtracted = source.sampleExtracted;
@@ -1439,84 +1430,66 @@ export function Step1SourceData() {
                         return (
                           <div
                             key={source.id}
-                            className={`p-3.5 rounded-xl border transition-all ${
+                            className={`px-3 py-2 rounded-lg border transition-all flex items-center justify-between gap-2 ${
                               isFullyReady
                                 ? "bg-emerald-500/5 border-emerald-500/25"
                                 : "bg-[var(--bg-tertiary)] border-[var(--border)]"
                             }`}
                           >
-                            <div className="flex items-center justify-between gap-3 flex-wrap">
-                              {/* Source Info */}
-                              <div className="flex items-center gap-3 min-w-[200px]">
-                                <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-bold text-xs ${
-                                  source.type === 'ORACLE_EBS' ? 'bg-red-500/10 text-red-500' :
-                                  source.type === 'INFOR' ? 'bg-orange-500/10 text-orange-500' :
-                                  source.type === 'EXCEL_CSV' ? 'bg-emerald-500/10 text-emerald-500' :
-                                  'bg-blue-500/10 text-blue-500'
-                                }`}>
-                                  {idx + 1}
-                                </div>
-                                <div>
-                                  <div className="flex items-center gap-2">
-                                    <h4 className="text-[13px] font-bold text-[var(--text-primary)]">{source.name}</h4>
-                                    <Badge variant="neutral">{source.type}</Badge>
-                                    {isFullyReady && (
-                                      <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full">
-                                        <Check className="w-3 h-3" /> Ready for Mapping
-                                      </span>
-                                    )}
-                                  </div>
-                                  <p className="text-[11px] text-[var(--text-tertiary)]">
-                                    {source.headers.length > 0 ? `${source.headers.length} fields detected` : "Schema pending extraction"} | {source.sub}
-                                  </p>
-                                </div>
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className={`w-6 h-6 rounded-md flex items-center justify-center font-bold text-[11px] shrink-0 ${
+                                source.type === 'ORACLE_EBS' ? 'bg-red-500/10 text-red-500' :
+                                source.type === 'INFOR' ? 'bg-orange-500/10 text-orange-500' :
+                                source.type === 'EXCEL_CSV' ? 'bg-emerald-500/10 text-emerald-500' :
+                                'bg-blue-500/10 text-blue-500'
+                              }`}>
+                                {idx + 1}
                               </div>
+                              <span className="text-[12.5px] font-semibold text-[var(--text-primary)] truncate">
+                                {source.name}
+                              </span>
+                              {source.headers.length > 0 && (
+                                <span className="text-[11px] font-mono text-[var(--text-tertiary)] shrink-0">
+                                  ({source.headers.length} fields)
+                                </span>
+                              )}
+                            </div>
 
-                              {/* Checklist Items: Status Ticks Only (Actions clicked under Add Migration Sources) */}
-                              <div className="flex items-center gap-3">
-                                {/* 1. Connection Test Status Tick */}
-                                {isTested ? (
-                                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold">
-                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" /> Connection Verified
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-600 dark:text-amber-400 text-[11px] font-semibold">
-                                    <AlertCircle className="w-3.5 h-3.5 text-amber-500" /> Pending Connection Test
-                                  </span>
-                                )}
+                            <div className="flex items-center gap-2 shrink-0">
+                              {isFullyReady ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold">
+                                  <CheckCircle2 className="w-3 h-3" /> Ready
+                                </span>
+                              ) : isTested ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 text-[11px] font-semibold">
+                                  <AlertCircle className="w-3 h-3" /> Pending Sample
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 text-[11px] font-semibold">
+                                  <AlertCircle className="w-3 h-3" /> Pending Test
+                                </span>
+                              )}
 
-                                {/* 2. 10 Sample Records Status Tick */}
-                                {isExtracted ? (
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 text-[11px] font-semibold">
-                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" /> 10 Rows Staged
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() => setPreviewModalSource(source)}
-                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] hover:bg-gray-100 dark:hover:bg-gray-800 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                                      title="Preview 10 Sample Records"
-                                    >
-                                      <Eye className="w-3 h-3 text-emerald-500" />
-                                      <span>Preview</span>
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-500/10 border border-amber-500/25 text-amber-600 dark:text-amber-400 text-[11px] font-semibold">
-                                    <AlertCircle className="w-3.5 h-3.5 text-amber-500" /> Pending Sample Data
-                                  </span>
-                                )}
-
-                                {/* Delete Source */}
+                              {isExtracted && (
                                 <button
                                   type="button"
-                                  onClick={() => removeSourceFromBasket(source.id)}
-                                  className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--text-tertiary)] hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
-                                  title="Remove source"
+                                  onClick={() => setPreviewModalSource(source)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md border border-[var(--border)] bg-[var(--bg-primary)] hover:bg-gray-100 dark:hover:bg-gray-800 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                                  title="Preview Sample Records"
                                 >
-                                  <Trash2 className="w-4 h-4" />
+                                  <Eye className="w-3 h-3 text-emerald-500" />
+                                  <span>Preview</span>
                                 </button>
-                              </div>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => removeSourceFromBasket(source.id)}
+                                className="w-7 h-7 rounded-md flex items-center justify-center text-[var(--text-tertiary)] hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
+                                title="Remove source"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           </div>
                         );
